@@ -472,6 +472,7 @@ class DivDetModel(DetectionModel):
         sn = getattr(det, "stylenull", None)
         lq = getattr(det, "locqual", None)
         vfm = getattr(self, "_vfm_box", None)
+        kd = getattr(self, "_kd_box", None)
         l10_tap = getattr(self, "_l10_tap", None)
         if getattr(self, "_const_o2m", False) and getattr(self, "criterion", None) is not None:
             _lock_const_o2m(self.criterion)
@@ -528,6 +529,9 @@ class DivDetModel(DetectionModel):
         if vfm is not None and s10_1 is not None and s10_2 is not None and f1 is not None and f2 is not None:
             l_vfm = vfm.compute_loss(batch["img"], s10_1, s10_2, f1[1], f2[1], batch)
             align = align + l_vfm
+        if kd is not None and f1 is not None and f2 is not None and isinstance(p1, dict) and isinstance(p2, dict):
+            l_kd = kd.compute_loss(batch["img"], f1, f2, p1, p2, batch)
+            align = align + l_kd
         total = 0.5 * loss_clean + 0.5 * loss_div + align * batch["img"].shape[0] / loss_clean.numel()
         return total, items
 
@@ -874,6 +878,9 @@ def on_r12_epoch_start(tr) -> None:
     vfm = getattr(m, "_vfm_box", None)
     if vfm is not None:
         vfm.set_epoch(tr.epoch)
+    kd = getattr(m, "_kd_box", None)
+    if kd is not None:
+        kd.set_epoch(tr.epoch)
     if getattr(m, "_const_o2m", False) and getattr(m, "criterion", None) is not None:
         _lock_const_o2m(m.criterion)
 
@@ -901,6 +908,9 @@ def on_r12_epoch_end(tr) -> None:
     vfm = getattr(m, "_vfm_box", None)
     if vfm is not None:
         r14.update(vfm.diag_report())
+    kd = getattr(m, "_kd_box", None)
+    if kd is not None:
+        r14.update(kd.diag_report())
     if r14:
         m._r14_stats = dict(r14)
         if ema_m is not None:
@@ -1580,6 +1590,269 @@ def add_dinov2kd(model: nn.Module) -> None:
     model._vfm_box = DinoV2TeacherBox(c_l10=c_l10, c_p4=c_p4, weight=6.0, warmup_epochs=3)
 
 
+class YoloTeacherBox(_TransientBox):
+    """Frozen same-family YOLO26s/m cross-view distillation teacher (0% inference overhead).
+    Runs teacher FP16 on idle cuda:1 over x_clean, supervising YOLO26n student on both x_clean (0.3) and
+    x_div (0.7) via (1) one2many + one2one top-k confidence-weighted cls BCE & fg box Smooth-L1 KD and
+    (2) FG-weighted P3/P4/P5 neck cosine KD with Epoch-0 student-detach projector warmup."""
+
+    def __init__(
+        self,
+        s_chs: list[int],
+        t_chs: list[int],
+        kaggle_ref: str,
+        ckpt_name: str,
+        w_cls_o2m: float = 0.6,
+        w_cls_o2o: float = 0.4,
+        w_box_o2m: float = 0.15,
+        w_box_o2o: float = 0.10,
+        w_feat: float = 0.4,
+    ):
+        self.s_chs = list(s_chs)
+        self.t_chs = list(t_chs)
+        self.kaggle_ref = kaggle_ref
+        self.ckpt_name = ckpt_name
+        self.w_cls_o2m = float(w_cls_o2m)
+        self.w_cls_o2o = float(w_cls_o2o)
+        self.w_box_o2m = float(w_box_o2m)
+        self.w_box_o2o = float(w_box_o2o)
+        self.w_feat = float(w_feat)
+        self.epoch = 0
+        self.projs = nn.ModuleList([nn.Conv2d(sc, tc, 1, bias=False) for sc, tc in zip(self.s_chs, self.t_chs)])
+        for p in self.projs:
+            nn.init.xavier_uniform_(p.weight)
+        self._teacher: nn.Module | None = None
+        self._teacher_dev: torch.device | None = None
+        self._t_feats_buf: list[torch.Tensor] = []
+        self._stat_cls_o2m = 0.0
+        self._stat_cls_o2o = 0.0
+        self._stat_box = 0.0
+        self._stat_feat = 0.0
+        self._step_count = 0
+
+    def set_epoch(self, ep: int) -> None:
+        self.epoch = int(ep)
+
+    def _feat_ramp(self) -> float:
+        return min(1.0, max(0.0, float(self.epoch) / 2.0))
+
+    def _head_ramp(self) -> float:
+        return 0.5 if self.epoch == 0 else 1.0
+
+    def ensure_device(self, dev: torch.device) -> None:
+        if self.projs[0].weight.device != dev:
+            self.projs.to(dev)
+
+    def _pick_teacher_device(self, student_dev: torch.device) -> torch.device:
+        if student_dev.type == "cuda" and torch.cuda.device_count() > 1:
+            return torch.device("cuda:1" if (student_dev.index or 0) == 0 else "cuda:0")
+        return student_dev
+
+    def _resolve_ckpt(self) -> str:
+        import os
+        from pathlib import Path
+
+        override = os.environ.get("ORX_TEACHER_CKPT")
+        if override and Path(override).exists():
+            return override
+        from bench.data import fetch_kaggle
+
+        d = fetch_kaggle(self.kaggle_ref, Path("/tmp/bench_teachers"))
+        p = d / self.ckpt_name
+        assert p.exists(), f"Teacher checkpoint {p} not found in {d}"
+        return str(p)
+
+    def _get_teacher(self, student_dev: torch.device) -> tuple[nn.Module, torch.device]:
+        tdev = self._pick_teacher_device(student_dev)
+        if self._teacher is None:
+            from ultralytics import YOLO
+
+            ckpt = self._resolve_ckpt()
+            t = YOLO(ckpt).model.float().eval()
+            for p in t.parameters():
+                p.requires_grad_(False)
+            det = t.model[-1]
+            det._forward_hooks.clear()
+            det._forward_pre_hooks.clear()
+            det.register_forward_pre_hook(self._capture_t_feats)
+            self._teacher = t
+            print(f"[kd] loaded teacher ckpt={ckpt} onto {tdev}", flush=True)
+        if self._teacher_dev != tdev:
+            self._teacher = self._teacher.to(device=tdev, dtype=torch.float16 if tdev.type == "cuda" else torch.float32)
+            self._teacher_dev = tdev
+        return self._teacher, tdev
+
+    def _capture_t_feats(self, module, inputs) -> None:
+        self._t_feats_buf = list(inputs[0])
+
+    def _extract_teacher(self, img_clean: torch.Tensor):
+        sdev = img_clean.device
+        teacher, tdev = self._get_teacher(sdev)
+        self._t_feats_buf = []
+        with torch.inference_mode():
+            xc = img_clean.detach().to(device=tdev, dtype=torch.float16 if tdev.type == "cuda" else torch.float32)
+            _, preds = teacher(xc)
+            t_feats = [f.to(device=sdev, dtype=torch.float32).clone() for f in self._t_feats_buf]
+            self._t_feats_buf = []
+            t_o2m_s = preds["one2many"]["scores"].to(device=sdev, dtype=torch.float32).clone()
+            t_o2m_b = preds["one2many"]["boxes"].to(device=sdev, dtype=torch.float32).clone()
+            t_o2o_s = preds["one2one"]["scores"].to(device=sdev, dtype=torch.float32).clone()
+            t_o2o_b = preds["one2one"]["boxes"].to(device=sdev, dtype=torch.float32).clone()
+        return t_feats, (t_o2m_s, t_o2m_b), (t_o2o_s, t_o2o_b)
+
+    @staticmethod
+    def _head_kd_pair(s_c: dict, s_d: dict, t_s: torch.Tensor, t_b: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+        sc_s, sd_s = s_c["scores"].float(), s_d["scores"].float()
+        sc_b, sd_b = s_c["boxes"].float(), s_d["boxes"].float()
+        t_prob = torch.sigmoid(t_s)
+        t_conf = t_prob.max(dim=1).values  # (B, Na)
+        s_conf = torch.sigmoid(sc_s.detach()).max(dim=1).values
+        kk = min(k, t_conf.shape[1])
+        _, idx = torch.maximum(t_conf, s_conf).topk(kk, dim=1)
+        g = lambda x: x.gather(2, idx[:, None].expand(-1, x.shape[1], -1))
+        tp_k, tb_k = g(t_prob), g(t_b)
+        tc_k = t_conf.gather(1, idx)
+        w_cls = 0.25 + tc_k
+        w_cls_sum = w_cls.sum().clamp_min(1e-6)
+        lc = (F.binary_cross_entropy_with_logits(g(sc_s), tp_k, reduction="none").mean(dim=1) * w_cls).sum() / w_cls_sum
+        ld = (F.binary_cross_entropy_with_logits(g(sd_s), tp_k, reduction="none").mean(dim=1) * w_cls).sum() / w_cls_sum
+        l_cls = 0.3 * lc + 0.7 * ld
+
+        fg = (tc_k > 0.20).float() * tc_k
+        fg_sum = fg.sum()
+        if fg_sum > 0:
+            bc = (F.smooth_l1_loss(g(sc_b), tb_k, beta=0.5, reduction="none").mean(dim=1) * fg).sum() / fg_sum.clamp_min(1e-6)
+            bd = (F.smooth_l1_loss(g(sd_b), tb_k, beta=0.5, reduction="none").mean(dim=1) * fg).sum() / fg_sum.clamp_min(1e-6)
+            l_box = 0.3 * bc + 0.7 * bd
+        else:
+            l_box = sc_b.sum() * 0.0
+        return l_cls, l_box
+
+    @staticmethod
+    def _fg_weight_map(bs: int, h: int, w: int, batch: dict, dev: torch.device) -> torch.Tensor:
+        w_map = torch.full((bs, h, w), 0.2, device=dev, dtype=torch.float32)
+        bboxes = batch.get("bboxes")
+        bidx = batch.get("batch_idx")
+        if bboxes is not None and bboxes.numel() > 0:
+            bb = bboxes.to(dev, dtype=torch.float32)
+            bi = bidx.to(dev, dtype=torch.long).view(-1).clamp(0, bs - 1)
+            x1 = ((bb[:, 0] - 0.5 * bb[:, 2]).clamp(0.0, 1.0) * w).floor().long().clamp(0, w - 1)
+            y1 = ((bb[:, 1] - 0.5 * bb[:, 3]).clamp(0.0, 1.0) * h).floor().long().clamp(0, h - 1)
+            x2 = ((bb[:, 0] + 0.5 * bb[:, 2]).clamp(0.0, 1.0) * w).ceil().long().clamp(1, w)
+            y2 = ((bb[:, 1] + 0.5 * bb[:, 3]).clamp(0.0, 1.0) * h).ceil().long().clamp(1, h)
+            x2 = torch.maximum(x2, x1 + 1)
+            y2 = torch.maximum(y2, y1 + 1)
+            xs = torch.arange(w, device=dev).view(1, 1, w)
+            ys = torch.arange(h, device=dev).view(1, h, 1)
+            mx = (xs >= x1.view(-1, 1, 1)) & (xs < x2.view(-1, 1, 1))
+            my = (ys >= y1.view(-1, 1, 1)) & (ys < y2.view(-1, 1, 1))
+            fg_acc = torch.zeros((bs, h, w), device=dev, dtype=torch.float32)
+            n_b = int(bb.shape[0])
+            for start in range(0, n_b, 128):
+                end = min(start + 128, n_b)
+                m_blk = (my[start:end] & mx[start:end]).float()
+                oh = F.one_hot(bi[start:end], num_classes=bs).float()
+                fg_acc = fg_acc + torch.einsum("kb,khw->bhw", oh, m_blk)
+            w_map = torch.where(fg_acc > 0, torch.ones_like(w_map), w_map)
+        return w_map / w_map.mean().clamp_min(1e-6)
+
+    def compute_loss(
+        self,
+        img_clean: torch.Tensor,
+        f_clean: list[torch.Tensor],
+        f_div: list[torch.Tensor],
+        p_clean: dict,
+        p_div: dict,
+        batch: dict,
+    ) -> torch.Tensor:
+        import time
+
+        dev = img_clean.device
+        self.ensure_device(dev)
+        self._step_count += 1
+        do_log = self._step_count in (1, 10, 50)
+        t0 = time.perf_counter() if do_log else 0.0
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            t_feats, (t_o2m_s, t_o2m_b), (t_o2o_s, t_o2o_b) = self._extract_teacher(img_clean)
+            t1 = time.perf_counter() if do_log else 0.0
+            # 1. Cross-view head KD on both one2many (drives backbone+neck) and one2one (deployed E2E head)
+            l_cls_o2m, l_box_o2m = self._head_kd_pair(p_clean["one2many"], p_div["one2many"], t_o2m_s, t_o2m_b, k=160)
+            l_cls_o2o, l_box_o2o = self._head_kd_pair(p_clean["one2one"], p_div["one2one"], t_o2o_s, t_o2o_b, k=64)
+            l_head = self._head_ramp() * (
+                self.w_cls_o2m * l_cls_o2m
+                + self.w_cls_o2o * l_cls_o2o
+                + self.w_box_o2m * l_box_o2m
+                + self.w_box_o2o * l_box_o2o
+            )
+
+            # 2. Foreground-weighted P3/P4/P5 neck cosine KD (Epoch-0 student-detach projector warmup)
+            warmup_proj = self.epoch == 0
+            bs = img_clean.shape[0]
+            l_feat_sum = img_clean.sum() * 0.0
+            for proj, sc, sd, tf in zip(self.projs, f_clean, f_div, t_feats):
+                with torch.no_grad():
+                    tn = F.normalize(tf, dim=1)
+                    wm = self._fg_weight_map(bs, sc.shape[-2], sc.shape[-1], batch, dev)
+                xc = sc.detach().float() if warmup_proj else sc.float()
+                xd = sd.detach().float() if warmup_proj else sd.float()
+                pc = F.normalize(proj(xc), dim=1)
+                pd = F.normalize(proj(xd), dim=1)
+                dc = ((1.0 - (pc * tn).sum(dim=1)) * wm).mean()
+                dd = ((1.0 - (pd * tn).sum(dim=1)) * wm).mean()
+                l_feat_sum = l_feat_sum + (0.3 * dc + 0.7 * dd)
+            l_feat = l_feat_sum / float(len(self.projs))
+            feat_scale = 2.0 if warmup_proj else (self._feat_ramp() * self.w_feat)
+
+            self._stat_cls_o2m = float(l_cls_o2m.detach().item())
+            self._stat_cls_o2o = float(l_cls_o2o.detach().item())
+            self._stat_box = float((0.5 * l_box_o2m + 0.5 * l_box_o2o).detach().item())
+            self._stat_feat = float(l_feat.detach().item())
+            if do_log:
+                t2 = time.perf_counter()
+                m0a = torch.cuda.memory_allocated(0) / 1e9 if dev.type == "cuda" else 0.0
+                m0r = torch.cuda.memory_reserved(0) / 1e9 if dev.type == "cuda" else 0.0
+                m1r = torch.cuda.memory_reserved(1) / 1e9 if (dev.type == "cuda" and torch.cuda.device_count() > 1) else 0.0
+                print(
+                    f"[kd_perf] step={self._step_count} B={bs} tdev={self._teacher_dev} "
+                    f"dt_t={(t1 - t0) * 1e3:.0f}ms dt_kd={(t2 - t1) * 1e3:.0f}ms "
+                    f"mem0={m0a:.2f}/{m0r:.2f}G mem1={m1r:.2f}G",
+                    flush=True,
+                )
+            return l_head + feat_scale * l_feat
+
+    def diag_report(self) -> dict[str, float]:
+        return {
+            "kd_cls_o2m": self._stat_cls_o2m,
+            "kd_cls_o2o": self._stat_cls_o2o,
+            "kd_box": self._stat_box,
+            "kd_feat": self._stat_feat,
+        }
+
+
+def add_yolo26s_kd(model: nn.Module) -> None:
+    """Cross-view distillation from frozen R14-T2 YOLO26s+divdet teacher (26.10 pooled shift; 0% inference overhead)."""
+    det = model.model[-1]
+    s_chs = [det.cv2[i][0].conv.in_channels for i in range(det.nl)]
+    model._kd_box = YoloTeacherBox(
+        s_chs=s_chs,
+        t_chs=[128, 256, 512],
+        kaggle_ref="cietlak/adaptdet-teachers",
+        ckpt_name="yolo26s_bdd_s0_best.pt",
+    )
+
+
+def add_yolo26m_kd(model: nn.Module) -> None:
+    """Cross-view distillation from frozen R14-T1 YOLO26m+divdet teacher (0% inference overhead)."""
+    det = model.model[-1]
+    s_chs = [det.cv2[i][0].conv.in_channels for i in range(det.nl)]
+    model._kd_box = YoloTeacherBox(
+        s_chs=s_chs,
+        t_chs=[256, 512, 512],
+        kaggle_ref="cietlak/adaptdet-teachers",
+        ckpt_name="yolo26m_bdd_s0_best.pt",
+    )
+
+
 # --- Candidate B: spatialctx (L2, L4, L6, L8; from Round 9) ------------------------------------------------------
 class SpatialRetinexGate(nn.Module):
     def __init__(self, c: int):
@@ -1774,6 +2047,8 @@ ADD = {
     "divdet_phys": add_divdet_phys,
     "const_o2m": add_const_o2m,
     "dinov2kd": add_dinov2kd,
+    "yolo26s_kd": add_yolo26s_kd,
+    "yolo26m_kd": add_yolo26m_kd,
     "physaug": add_physaug,
     "wavenp": add_wavenp,
     "locqual": add_locqual,
@@ -1845,6 +2120,19 @@ class ModTrainer(DetectionTrainer):
                 "weight_decay": decay,
                 "use_muon": False,
                 "param_group": "vfm_kd_proj_sgd",
+            })
+        kd = getattr(target, "_kd_box", None)
+        if kd is not None:
+            dev = next(target.parameters()).device
+            kd.ensure_device(dev)
+            opt.add_param_group({
+                "params": list(kd.projs.parameters()),
+                "lr": lr * 2.0,
+                "momentum": momentum,
+                "nesterov": True,
+                "weight_decay": decay,
+                "use_muon": False,
+                "param_group": "yolo_kd_proj_sgd",
             })
         return opt
 
