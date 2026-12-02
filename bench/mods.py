@@ -1434,7 +1434,7 @@ class DinoV2TeacherBox(_TransientBox):
         self.epoch = int(ep)
 
     def _ramp(self) -> float:
-        return min(1.0, float(self.epoch + 1) / float(self.warmup_epochs))
+        return min(1.0, max(0.0, float(self.epoch) / float(max(self.warmup_epochs - 1, 1))))
 
     def ensure_device(self, dev: torch.device) -> None:
         if self.proj_l10.weight.device != dev:
@@ -1504,13 +1504,19 @@ class DinoV2TeacherBox(_TransientBox):
         with torch.amp.autocast(device_type=dev.type, enabled=False):
             t32 = self.extract_teacher(img_clean)  # (B, 384, 24, 24), L2-normalized fp32
             t1 = time.perf_counter() if do_log else 0.0
+            # Epoch 0: detach student features so random 1x1 projectors warm up without corrupting pretrained COCO weights
+            warmup_proj = self.epoch == 0
+            x10_c = s10_clean.detach().float() if warmup_proj else s10_clean.float()
+            x10_d = s10_div.detach().float() if warmup_proj else s10_div.float()
+            x4_c = p4_clean.detach().float() if warmup_proj else p4_clean.float()
+            x4_d = p4_div.detach().float() if warmup_proj else p4_div.float()
             # 1. Global + Spatial Relational Affinity on L10 (C2PSA, P5/32)
             with torch.no_grad():
                 t20 = F.normalize(F.interpolate(t32, size=s10_clean.shape[-2:], mode="bilinear", align_corners=False), dim=1)
                 tf = t20.flatten(2)  # (B, 384, N)
                 at = torch.bmm(tf.transpose(1, 2), tf)
-            p10_c = F.normalize(self.proj_l10(s10_clean.float()), dim=1)
-            p10_d = F.normalize(self.proj_l10(s10_div.float()), dim=1)
+            p10_c = F.normalize(self.proj_l10(x10_c), dim=1)
+            p10_d = F.normalize(self.proj_l10(x10_d), dim=1)
             l_cos_c = (1.0 - (p10_c * t20).sum(dim=1)).mean()
             l_cos_d = (1.0 - (p10_d * t20).sum(dim=1)).mean()
             l_cos = 0.3 * l_cos_c + 0.7 * l_cos_d
@@ -1562,8 +1568,8 @@ class DinoV2TeacherBox(_TransientBox):
                             w_map = w_map + torch.einsum("kb,khw->bhw", oh, m_blk)
                         t40 = F.normalize(F.interpolate(t32, size=(h4, w4), mode="bilinear", align_corners=False), dim=1)
                 if n_boxes > 0:
-                    s4_c = F.normalize(self.proj_p4(p4_clean.float()), dim=1)
-                    s4_d = F.normalize(self.proj_p4(p4_div.float()), dim=1)
+                    s4_c = F.normalize(self.proj_p4(x4_c), dim=1)
+                    s4_d = F.normalize(self.proj_p4(x4_d), dim=1)
                     dist_map = 0.3 * (1.0 - (s4_c * t40).sum(dim=1)) + 0.7 * (1.0 - (s4_d * t40).sum(dim=1))
                     l_roi = (dist_map * w_map).sum()
 
@@ -1582,7 +1588,9 @@ class DinoV2TeacherBox(_TransientBox):
                     f"mem0={m0a:.2f}/{m0r:.2f}G mem1={m1r:.2f}G n_boxes={n_boxes}",
                     flush=True,
                 )
-            return self._ramp() * self.weight * (l_cos + 2.0 * l_rel + 6.0 * l_roi)
+            raw = l_cos + 2.0 * l_rel + 2.5 * l_roi
+            scale = 2.0 if warmup_proj else (self._ramp() * self.weight)
+            return scale * raw
 
     def diag_report(self) -> dict[str, float]:
         return {
@@ -1617,7 +1625,7 @@ def add_dinov2kd(model: nn.Module) -> None:
     c_p4 = det.cv2[1][0].conv.in_channels
     model._l10_tap = L10Tap()
     model.model[10].register_forward_hook(model._l10_tap)
-    model._vfm_box = DinoV2TeacherBox(c_l10=c_l10, c_p4=c_p4, weight=6.0, warmup_epochs=3)
+    model._vfm_box = DinoV2TeacherBox(c_l10=c_l10, c_p4=c_p4, weight=0.4, warmup_epochs=3)
 
 
 # --- Candidate B: spatialctx (L2, L4, L6, L8; from Round 9) ------------------------------------------------------
