@@ -4,10 +4,10 @@ data_dir: /tmp/bench_data
 model: yolo26n
 epochs: 30
 imgsz: 640
-seed: 0
+seed: 2
 eval_splits: [valid, night, nightrain, duskrain, dayrain]
 shift_eval: false
-export_gt: true
+export_gt: false
 causal_eval: false
 mods: [divdet]
 gpu_plan: [[bdd]]
