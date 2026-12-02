@@ -9,6 +9,6 @@ eval_splits: [valid, night, nightrain, duskrain, dayrain]
 shift_eval: false
 export_gt: false
 causal_eval: false
-mods: [divdet_phys]
+mods: [divdet_phys, noalign]
 gpu_plan: [[bdd]]
 extra: {optimizer: MuSGD, lr0: 0.01, lrf: 0.01, momentum: 0.9, warmup_bias_lr: 0.0}
