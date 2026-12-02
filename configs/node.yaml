@@ -1,4 +1,4 @@
-# R12-Ctrl: stock YOLO26n + Div-Ldet (seed 0, pooled_shift + GT export control)
+# R14-B1f-DivAlignFix: DivAlign (CVPR 2024) fairness fix without o2m decay (0% inference cost)
 smoke: false
 data_dir: /tmp/bench_data
 model: yolo26n
@@ -7,8 +7,8 @@ imgsz: 640
 seed: 0
 eval_splits: [valid, night, nightrain, duskrain, dayrain]
 shift_eval: false
-export_gt: true
+export_gt: false
 causal_eval: false
-mods: [divdet]
+mods: [divalign_unscaled]
 gpu_plan: [[bdd]]
 extra: {optimizer: MuSGD, lr0: 0.01, lrf: 0.01, momentum: 0.9, warmup_bias_lr: 0.0}
