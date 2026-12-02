@@ -1402,11 +1402,13 @@ class L10Tap:
 class DinoV2TeacherBox(_TransientBox):
     """Frozen timm DINOv2-S/14-reg4 cross-view semantic teacher + training-only linear projectors (0 inference cost).
     Aligns clean & diversified student L10 (C2PSA) globally (cosine + spatial relational affinity) and P4 neck
-    instance-wise (class-balanced GT-box RoIAlign for boxes >= 32 px) against DINOv2(x_clean) at 448x448."""
+    instance-wise (class-balanced GT-box RoIAlign for boxes >= 32 px) against DINOv2(x_clean) at 336x336.
+    Offloads frozen teacher to cuda:1 when >=2 GPUs exist (zero VRAM impact on cuda:0) and micro-batches chunk=4."""
 
     MODEL_NAME = "vit_small_patch14_reg4_dinov2.lvd142m"
     TEACHER_DIM = 384
-    TEACHER_IMG = 448
+    TEACHER_IMG = 336
+    TEACHER_CHUNK = 4
 
     def __init__(self, c_l10: int, c_p4: int, weight: float = 0.5, warmup_epochs: int = 3):
         self.c_l10 = c_l10
@@ -1426,6 +1428,7 @@ class DinoV2TeacherBox(_TransientBox):
         self._stat_rel = 0.0
         self._stat_roi = 0.0
         self._stat_nboxes = 0.0
+        self._step_count = 0
 
     def set_epoch(self, ep: int) -> None:
         self.epoch = int(ep)
@@ -1439,7 +1442,13 @@ class DinoV2TeacherBox(_TransientBox):
         if self.proj_p4.weight.device != dev:
             self.proj_p4.to(dev)
 
-    def _get_teacher(self, dev: torch.device) -> nn.Module:
+    def _pick_teacher_device(self, student_dev: torch.device) -> torch.device:
+        if student_dev.type == "cuda" and torch.cuda.device_count() > 1:
+            return torch.device("cuda:1" if (student_dev.index or 0) == 0 else "cuda:0")
+        return student_dev
+
+    def _get_teacher(self, student_dev: torch.device) -> tuple[nn.Module, torch.device]:
+        tdev = self._pick_teacher_device(student_dev)
         if self._teacher is None:
             import timm
 
@@ -1447,27 +1456,34 @@ class DinoV2TeacherBox(_TransientBox):
             for p in t.parameters():
                 p.requires_grad_(False)
             self._teacher = t
-        if self._teacher_dev != dev:
-            self._teacher = self._teacher.to(device=dev, dtype=torch.float16 if dev.type == "cuda" else torch.float32)
-            self._teacher_dev = dev
-        return self._teacher
+        if self._teacher_dev != tdev:
+            self._teacher = self._teacher.to(device=tdev, dtype=torch.float16 if tdev.type == "cuda" else torch.float32)
+            self._teacher_dev = tdev
+        return self._teacher, tdev
 
-    @torch.no_grad()
     def extract_teacher(self, img_clean: torch.Tensor) -> torch.Tensor:
-        dev = img_clean.device
-        teacher = self._get_teacher(dev)
-        x = F.interpolate(img_clean.float(), size=(self.TEACHER_IMG, self.TEACHER_IMG), mode="bilinear", align_corners=False)
-        mean = self._mean.to(dev)
-        std = self._std.to(dev)
-        x = (x - mean) / std
-        if dev.type == "cuda":
-            x = x.half()
-        feat = teacher.forward_features(x)
+        sdev = img_clean.device
+        teacher, tdev = self._get_teacher(sdev)
+        mean = self._mean.to(tdev)
+        std = self._std.to(tdev)
         n_pre = int(getattr(teacher, "num_prefix_tokens", 5))
-        spatial = feat[:, n_pre:, :].float()
-        gs = int(round(spatial.shape[1] ** 0.5))
-        grid = spatial.transpose(1, 2).reshape(img_clean.shape[0], self.TEACHER_DIM, gs, gs)
-        return F.normalize(grid, dim=1)
+        b = img_clean.shape[0]
+        chunks = []
+        with torch.inference_mode():
+            for i in range(0, b, self.TEACHER_CHUNK):
+                xc = img_clean[i : i + self.TEACHER_CHUNK].detach().to(device=tdev, dtype=torch.float32)
+                xc = F.interpolate(xc, size=(self.TEACHER_IMG, self.TEACHER_IMG), mode="bilinear", align_corners=False)
+                xc = (xc - mean) / std
+                if tdev.type == "cuda":
+                    xc = xc.half()
+                feat = teacher.forward_features(xc)
+                spatial = feat[:, n_pre:, :].float()
+                gs = int(round(spatial.shape[1] ** 0.5))
+                grid = spatial.transpose(1, 2).reshape(xc.shape[0], self.TEACHER_DIM, gs, gs)
+                chunks.append(F.normalize(grid, dim=1))
+            out = torch.cat(chunks, dim=0)
+        # Clone outside inference_mode so autograd receives a normal detached tensor on student_dev
+        return out.to(device=sdev, dtype=torch.float32).clone()
 
     def compute_loss(
         self,
@@ -1478,10 +1494,16 @@ class DinoV2TeacherBox(_TransientBox):
         p4_div: torch.Tensor,
         batch: dict,
     ) -> torch.Tensor:
+        import time
+
         dev = s10_clean.device
         self.ensure_device(dev)
+        self._step_count += 1
+        do_log = self._step_count in (1, 10, 50)
+        t0 = time.perf_counter() if do_log else 0.0
         with torch.amp.autocast(device_type=dev.type, enabled=False):
-            t32 = self.extract_teacher(img_clean)  # (B, 384, 32, 32), L2-normalized fp32
+            t32 = self.extract_teacher(img_clean)  # (B, 384, 24, 24), L2-normalized fp32
+            t1 = time.perf_counter() if do_log else 0.0
             # 1. Global + Spatial Relational Affinity on L10 (C2PSA, P5/32)
             t20 = F.normalize(F.interpolate(t32, size=s10_clean.shape[-2:], mode="area"), dim=1)
             p10_c = F.normalize(self.proj_l10(s10_clean.float()), dim=1)
@@ -1542,6 +1564,16 @@ class DinoV2TeacherBox(_TransientBox):
             self._stat_rel = float(l_rel.detach().item())
             self._stat_roi = float(l_roi.detach().item())
             self._stat_nboxes = float(n_boxes)
+            if do_log:
+                t2 = time.perf_counter()
+                m0 = torch.cuda.memory_reserved(0) / 1e9 if dev.type == "cuda" else 0.0
+                m1 = torch.cuda.memory_reserved(1) / 1e9 if (dev.type == "cuda" and torch.cuda.device_count() > 1) else 0.0
+                print(
+                    f"[vfm_perf] step={self._step_count} B={img_clean.shape[0]} tdev={self._teacher_dev} "
+                    f"dt_teacher={(t1 - t0) * 1e3:.0f}ms dt_loss={(t2 - t1) * 1e3:.0f}ms "
+                    f"mem0={m0:.2f}G mem1={m1:.2f}G n_boxes={n_boxes}",
+                    flush=True,
+                )
             return self._ramp() * self.weight * (l_cos + 2.0 * l_rel + 2.5 * l_roi)
 
     def diag_report(self) -> dict[str, float]:
