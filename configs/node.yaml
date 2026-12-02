@@ -1,4 +1,4 @@
-# R14-A1-DivPhysChoice: divdet xor PhysAug (50/50 per-sample choice, no double-stacking)
+# R16-E2-DivPhys3Way: 3-way mixture (1/3 div, 1/3 phys, 1/3 phys o div) + dual-head/neck consistency
 smoke: false
 data_dir: /tmp/bench_data
 model: yolo26n
@@ -9,6 +9,6 @@ eval_splits: [valid, night, nightrain, duskrain, dayrain]
 shift_eval: false
 export_gt: false
 causal_eval: false
-mods: [divdet_phys]
+mods: [divdet_phys3]
 gpu_plan: [[bdd]]
 extra: {optimizer: MuSGD, lr0: 0.01, lrf: 0.01, momentum: 0.9, warmup_bias_lr: 0.0}

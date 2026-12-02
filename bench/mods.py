@@ -275,10 +275,12 @@ def div_augment(img: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def _dual_head_align(p1: dict, p2: dict, k: int = 64) -> tuple[torch.Tensor, torch.Tensor]:
+def _dual_head_align(
+    p1: dict, p2: dict, k: int = 64, branches: tuple[str, ...] = ("one2many", "one2one")
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Paired cls/box output alignment on both one2many (trains backbone/neck) and one2one (inference head)."""
     cls_losses, box_losses = [], []
-    for branch in ("one2many", "one2one"):
+    for branch in branches:
         if branch not in p1 or branch not in p2:
             continue
         s1, s2 = p1[branch]["scores"].detach().float(), p2[branch]["scores"].float()
@@ -492,7 +494,12 @@ class DivDetModel(DetectionModel):
         z1 = None
         if pm is not None:
             z1, pm._last_z_hats = pm._last_z_hats, None
-        view = div_or_phys_augment(batch["img"]) if getattr(self, "_div_phys_choice", False) else div_augment(batch["img"])
+        if getattr(self, "_div_phys_3way", False):
+            view = div_phys_3way_augment(batch["img"])
+        elif getattr(self, "_div_phys_choice", False):
+            view = div_or_phys_augment(batch["img"])
+        else:
+            view = div_augment(batch["img"])
         z2, s10_2 = None, None
         try:
             loss_div, _ = super().loss({**batch, "img": view})
@@ -514,9 +521,13 @@ class DivDetModel(DetectionModel):
                 rbox.alpha = None
         if sn is not None and f1 is not None and f2 is not None:
             sn.update_cov(f1, f2)
-        c_cos = sum(1 - F.cosine_similarity(a.detach().float(), b.float(), dim=1).mean() for a, b in zip(f1, f2)) / len(f1)
-        l_cls, l_box = _dual_head_align(p1, p2, k=64) if (p1 is not None and isinstance(p2, dict)) else (0.0, 0.0)
-        align = 0.5 * c_cos + 0.25 * l_cls + 0.05 * l_box
+        if getattr(self, "_no_align", False):
+            align = torch.zeros((), device=loss_clean.device)
+        else:
+            c_cos = sum(1 - F.cosine_similarity(a.detach().float(), b.float(), dim=1).mean() for a, b in zip(f1, f2)) / len(f1)
+            branches = ("one2many",) if getattr(self, "_o2m_only_align", False) else ("one2many", "one2one")
+            l_cls, l_box = _dual_head_align(p1, p2, k=64, branches=branches) if (p1 is not None and isinstance(p2, dict)) else (0.0, 0.0)
+            align = 0.5 * c_cos + 0.25 * l_cls + 0.05 * l_box
         if pm is not None and z1 is not None and z2 is not None and isinstance(p1, dict) and "one2many" in p1:
             fg_mask, target_labels = self._tal_targets(p1["one2many"], batch)
             align = align + pm.compute_loss(z1, z2, fg_mask, target_labels)
@@ -1375,6 +1386,23 @@ def div_or_phys_augment(img: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def div_phys_3way_augment(img: torch.Tensor) -> torch.Tensor:
+    """Per-sample 3-way mixture: 1/3 div_augment, 1/3 physaug_augment, 1/3 physaug(div_augment)."""
+    b = img.shape[0]
+    u = torch.rand(b, device=img.device)
+    out = img.clone()
+    m0 = u < (1.0 / 3.0)
+    m1 = (u >= (1.0 / 3.0)) & (u < (2.0 / 3.0))
+    m2 = u >= (2.0 / 3.0)
+    if m0.any():
+        out[m0] = div_augment(img[m0])
+    if m1.any():
+        out[m1] = physaug_augment(img[m1])
+    if m2.any():
+        out[m2] = physaug_augment(div_augment(img[m2]))
+    return out
+
+
 class _TransientBox:
     """Plain non-Module container excluded from deepcopy (ModelEMA) and pickle (best.pt) -> 0 inference overhead."""
 
@@ -1563,6 +1591,22 @@ def add_divdet_phys(model: nn.Module) -> None:
     """Candidate +1 custom baseline: DivDet with per-sample 50/50 random choice of div_augment vs physaug_augment."""
     add_divdet(model)
     model._div_phys_choice = True
+
+
+def add_divdet_phys3(model: nn.Module) -> None:
+    """3-way Physics-Spectral mixture: 1/3 div, 1/3 phys, 1/3 phys(div) + dual-head/neck consistency."""
+    add_divdet(model)
+    model._div_phys_3way = True
+
+
+def add_noalign(model: nn.Module) -> None:
+    """Ablation: disables all feature & head consistency terms in DivDetModel (keeps 0.5 L_clean + 0.5 L_div)."""
+    model._no_align = True
+
+
+def add_o2m_only_align(model: nn.Module) -> None:
+    """Ablation: aligns only one2many head + neck features (removes one2one NMS-free head alignment)."""
+    model._o2m_only_align = True
 
 
 def add_const_o2m(model: nn.Module) -> None:
@@ -1772,6 +1816,9 @@ ADD = {
     "divalign": add_divalign,
     "divalign_unscaled": add_divalign_unscaled,
     "divdet_phys": add_divdet_phys,
+    "divdet_phys3": add_divdet_phys3,
+    "noalign": add_noalign,
+    "o2m_only_align": add_o2m_only_align,
     "const_o2m": add_const_o2m,
     "dinov2kd": add_dinov2kd,
     "physaug": add_physaug,
