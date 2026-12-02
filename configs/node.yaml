@@ -1,13 +1,13 @@
-# R12-Ctrl: stock YOLO26n + Div-Ldet (seed 0, pooled_shift + GT export control)
+# R14-T2-Yolo26s: YOLO26s (10.0M) + divdet Teacher Gate C2b & 10M capacity reference
 smoke: false
 data_dir: /tmp/bench_data
-model: yolo26n
+model: yolo26s
 epochs: 30
 imgsz: 640
 seed: 0
 eval_splits: [valid, night, nightrain, duskrain, dayrain]
 shift_eval: false
-export_gt: true
+export_gt: false
 causal_eval: false
 mods: [divdet]
 gpu_plan: [[bdd]]

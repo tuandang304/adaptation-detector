@@ -91,6 +91,28 @@ def evaluate_ckpt(
     if device != "cpu":
         res["efficiency"].update(efficiency.latency(pred, str(next((root / "valid" / "images").iterdir())), imgsz))
     if causal_eval and pooled_items:
+        full_p = res.get("pooled_shift_mAP50_95", 0.0)
+        ca: dict = {}
+        # Optional partial causal check: zero ONLY IoU-calibration alpha (keeps StripBoxCtx intact)
+        pred_zi = predict.load_predictor(ckpt, D.names_of(root), device=device)
+        tm_i = pred_zi.torch_module()
+        if hasattr(tm_i, "zero_iou_only") and getattr(tm_i.model[-1], "locqual", None) is not None:
+            tm_i.zero_iou_only()
+            zi_items, zi_splits = [], {}
+            for split, gt, ign, _ in pooled_items:
+                zdets = predict.predict_split(pred_zi, root, split, imgsz, gt)
+                _, zmi = evaluate.coco_eval(gt, zdets), evaluate.coco_eval(gt, zdets, ignore=ign)
+                zi_splits[split] = zmi["mAP50_95"]
+                zi_items.append((split, gt, ign, zdets))
+            _, zimip = _pool_eval(zi_items)
+            iou_drop = round(full_p - zimip["mAP50_95"], 3)
+            ca.update(
+                zero_iou_pooled_shift_mAP50_95=zimip["mAP50_95"],
+                iou_drop=iou_drop,
+                zero_iou_splits=zi_splits,
+            )
+            print(f"[causal_iou] {tag} full_pooled={full_p:.3f} zero_iou_pooled={zimip['mAP50_95']:.3f} iou_drop={iou_drop:+.3f} splits={zi_splits}", flush=True)
+        # Full causal check: disable all newly added inference ops
         pred_z = predict.load_predictor(ckpt, D.names_of(root), device=device)
         tm = pred_z.torch_module()
         if hasattr(tm, "zero_new_weights"):
@@ -102,14 +124,15 @@ def evaluate_ckpt(
                 z_splits[split] = zmi["mAP50_95"]
                 z_items.append((split, gt, ign, zdets))
             _, zmip = _pool_eval(z_items)
-            full_p = res.get("pooled_shift_mAP50_95", 0.0)
             drop = round(full_p - zmip["mAP50_95"], 3)
-            res["causal_ablation"] = {
-                "zero_pooled_shift_mAP50_95": zmip["mAP50_95"],
-                "pooled_drop": drop,
-                "zero_splits": z_splits,
-            }
+            ca.update(
+                zero_pooled_shift_mAP50_95=zmip["mAP50_95"],
+                pooled_drop=drop,
+                zero_splits=z_splits,
+            )
             print(f"[causal] {tag} full_pooled={full_p:.3f} zero_pooled={zmip['mAP50_95']:.3f} drop={drop:+.3f} splits={z_splits}", flush=True)
+        if ca:
+            res["causal_ablation"] = ca
     return res
 
 
