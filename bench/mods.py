@@ -1505,60 +1505,67 @@ class DinoV2TeacherBox(_TransientBox):
             t32 = self.extract_teacher(img_clean)  # (B, 384, 24, 24), L2-normalized fp32
             t1 = time.perf_counter() if do_log else 0.0
             # 1. Global + Spatial Relational Affinity on L10 (C2PSA, P5/32)
-            t20 = F.normalize(F.interpolate(t32, size=s10_clean.shape[-2:], mode="area"), dim=1)
+            with torch.no_grad():
+                t20 = F.normalize(F.interpolate(t32, size=s10_clean.shape[-2:], mode="bilinear", align_corners=False), dim=1)
+                tf = t20.flatten(2)  # (B, 384, N)
+                at = torch.bmm(tf.transpose(1, 2), tf)
             p10_c = F.normalize(self.proj_l10(s10_clean.float()), dim=1)
             p10_d = F.normalize(self.proj_l10(s10_div.float()), dim=1)
             l_cos_c = (1.0 - (p10_c * t20).sum(dim=1)).mean()
             l_cos_d = (1.0 - (p10_d * t20).sum(dim=1)).mean()
             l_cos = 0.3 * l_cos_c + 0.7 * l_cos_d
 
-            tf = t20.flatten(2)  # (B, 384, N)
-            at = torch.bmm(tf.transpose(1, 2), tf)
             pc_f, pd_f = p10_c.flatten(2), p10_d.flatten(2)
             l_rel_c = F.smooth_l1_loss(torch.bmm(pc_f.transpose(1, 2), pc_f), at, beta=0.1)
             l_rel_d = F.smooth_l1_loss(torch.bmm(pd_f.transpose(1, 2), pd_f), at, beta=0.1)
             l_rel = 0.3 * l_rel_c + 0.7 * l_rel_d
+            t_l10 = time.perf_counter() if do_log else 0.0
 
-            # 2. Class-Balanced GT-Box RoIAlign on P4 (L19, stride 16) for boxes >= 32 px
+            # 2. Class-Balanced GT-Box Masked Dense Alignment on P4 (L19, stride 16) for boxes >= 32 px
+            # Pure PyTorch static-shape mask (avoids torchvision.ops.roi_align cu130/deterministic OOM & dynamic-batch Conv2d)
             l_roi = p4_clean.sum() * 0.0
             n_boxes = 0
             bboxes = batch.get("bboxes")
             bidx = batch.get("batch_idx")
             cls = batch.get("cls")
             if bboxes is not None and bboxes.numel() > 0:
-                from torchvision.ops import roi_align
-
+                bs = img_clean.shape[0]
                 h_img, w_img = float(img_clean.shape[-2]), float(img_clean.shape[-1])
-                bb = bboxes.to(dev, dtype=torch.float32)
-                bi = bidx.to(dev, dtype=torch.float32).view(-1)
-                bc = cls.to(dev, dtype=torch.long).view(-1)
-                bw_px, bh_px = bb[:, 2] * w_img, bb[:, 3] * h_img
-                keep = (torch.maximum(bw_px, bh_px) >= 32.0) & (bw_px > 1.0) & (bh_px > 1.0)
-                if keep.any():
-                    bb, bi, bc = bb[keep], bi[keep], bc[keep]
-                    n_boxes = int(bb.shape[0])
-                    x1 = (bb[:, 0] - 0.5 * bb[:, 2]).clamp(0.0, 1.0)
-                    y1 = (bb[:, 1] - 0.5 * bb[:, 3]).clamp(0.0, 1.0)
-                    x2 = (bb[:, 0] + 0.5 * bb[:, 2]).clamp(0.0, 1.0)
-                    y2 = (bb[:, 1] + 0.5 * bb[:, 3]).clamp(0.0, 1.0)
-                    th, tw = float(t32.shape[-2]), float(t32.shape[-1])
-                    h4, w4 = float(p4_clean.shape[-2]), float(p4_clean.shape[-1])
-                    rois_t = torch.stack((bi, x1 * tw, y1 * th, x2 * tw, y2 * th), dim=1)
-                    rois_p4 = torch.stack((bi, x1 * w4, y1 * h4, x2 * w4, y2 * h4), dim=1)
-                    roi_t = F.normalize(roi_align(t32, rois_t, output_size=(3, 3), spatial_scale=1.0, aligned=True), dim=1)
-                    roi_c = F.normalize(
-                        self.proj_p4(roi_align(p4_clean.float(), rois_p4, output_size=(3, 3), spatial_scale=1.0, aligned=True)),
-                        dim=1,
-                    )
-                    roi_d = F.normalize(
-                        self.proj_p4(roi_align(p4_div.float(), rois_p4, output_size=(3, 3), spatial_scale=1.0, aligned=True)),
-                        dim=1,
-                    )
-                    dc = (1.0 - (roi_c * roi_t).sum(dim=1)).mean(dim=(1, 2))
-                    dd = (1.0 - (roi_d * roi_t).sum(dim=1)).mean(dim=(1, 2))
-                    per_box = 0.3 * dc + 0.7 * dd
-                    u_cls = bc.unique()
-                    l_roi = sum(per_box[bc == c].mean() for c in u_cls) / len(u_cls)
+                h4, w4 = p4_clean.shape[-2], p4_clean.shape[-1]
+                with torch.no_grad():
+                    bb = bboxes.to(dev, dtype=torch.float32)
+                    bi = bidx.to(dev, dtype=torch.long).view(-1).clamp(0, bs - 1)
+                    bc = cls.to(dev, dtype=torch.long).view(-1)
+                    bw_px, bh_px = bb[:, 2] * w_img, bb[:, 3] * h_img
+                    keep = (torch.maximum(bw_px, bh_px) >= 32.0) & (bw_px > 1.0) & (bh_px > 1.0)
+                    w_map = torch.zeros((bs, h4, w4), device=dev, dtype=torch.float32)
+                    if keep.any():
+                        bb, bi, bc = bb[keep], bi[keep], bc[keep]
+                        n_boxes = int(bb.shape[0])
+                        x1 = ((bb[:, 0] - 0.5 * bb[:, 2]).clamp(0.0, 1.0) * w4).floor().long().clamp(0, w4 - 1)
+                        y1 = ((bb[:, 1] - 0.5 * bb[:, 3]).clamp(0.0, 1.0) * h4).floor().long().clamp(0, h4 - 1)
+                        x2 = ((bb[:, 0] + 0.5 * bb[:, 2]).clamp(0.0, 1.0) * w4).ceil().long().clamp(1, w4)
+                        y2 = ((bb[:, 1] + 0.5 * bb[:, 3]).clamp(0.0, 1.0) * h4).ceil().long().clamp(1, h4)
+                        x2 = torch.maximum(x2, x1 + 1)
+                        y2 = torch.maximum(y2, y1 + 1)
+                        u_cls, inv_idx, counts = bc.unique(return_inverse=True, return_counts=True)
+                        xs = torch.arange(w4, device=dev).view(1, 1, w4)
+                        ys = torch.arange(h4, device=dev).view(1, h4, 1)
+                        mx = (xs >= x1.view(-1, 1, 1)) & (xs < x2.view(-1, 1, 1))
+                        my = (ys >= y1.view(-1, 1, 1)) & (ys < y2.view(-1, 1, 1))
+                        area = ((x2 - x1) * (y2 - y1)).float().clamp_min(1.0)
+                        box_w = (1.0 / (counts.float()[inv_idx] * float(len(u_cls)))) / area
+                        for start in range(0, n_boxes, 128):
+                            end = min(start + 128, n_boxes)
+                            m_blk = (my[start:end] & mx[start:end]).float() * box_w[start:end].view(-1, 1, 1)
+                            oh = F.one_hot(bi[start:end], num_classes=bs).float()
+                            w_map = w_map + torch.einsum("kb,khw->bhw", oh, m_blk)
+                        t40 = F.normalize(F.interpolate(t32, size=(h4, w4), mode="bilinear", align_corners=False), dim=1)
+                if n_boxes > 0:
+                    s4_c = F.normalize(self.proj_p4(p4_clean.float()), dim=1)
+                    s4_d = F.normalize(self.proj_p4(p4_div.float()), dim=1)
+                    dist_map = 0.3 * (1.0 - (s4_c * t40).sum(dim=1)) + 0.7 * (1.0 - (s4_d * t40).sum(dim=1))
+                    l_roi = (dist_map * w_map).sum()
 
             self._stat_cos = float(l_cos.detach().item())
             self._stat_rel = float(l_rel.detach().item())
@@ -1566,15 +1573,16 @@ class DinoV2TeacherBox(_TransientBox):
             self._stat_nboxes = float(n_boxes)
             if do_log:
                 t2 = time.perf_counter()
-                m0 = torch.cuda.memory_reserved(0) / 1e9 if dev.type == "cuda" else 0.0
-                m1 = torch.cuda.memory_reserved(1) / 1e9 if (dev.type == "cuda" and torch.cuda.device_count() > 1) else 0.0
+                m0a = torch.cuda.memory_allocated(0) / 1e9 if dev.type == "cuda" else 0.0
+                m0r = torch.cuda.memory_reserved(0) / 1e9 if dev.type == "cuda" else 0.0
+                m1r = torch.cuda.memory_reserved(1) / 1e9 if (dev.type == "cuda" and torch.cuda.device_count() > 1) else 0.0
                 print(
                     f"[vfm_perf] step={self._step_count} B={img_clean.shape[0]} tdev={self._teacher_dev} "
-                    f"dt_teacher={(t1 - t0) * 1e3:.0f}ms dt_loss={(t2 - t1) * 1e3:.0f}ms "
-                    f"mem0={m0:.2f}G mem1={m1:.2f}G n_boxes={n_boxes}",
+                    f"dt_t={(t1 - t0) * 1e3:.0f}ms dt_l10={(t_l10 - t1) * 1e3:.0f}ms dt_p4={(t2 - t_l10) * 1e3:.0f}ms "
+                    f"mem0={m0a:.2f}/{m0r:.2f}G mem1={m1r:.2f}G n_boxes={n_boxes}",
                     flush=True,
                 )
-            return self._ramp() * self.weight * (l_cos + 2.0 * l_rel + 2.5 * l_roi)
+            return self._ramp() * self.weight * (l_cos + 2.0 * l_rel + 6.0 * l_roi)
 
     def diag_report(self) -> dict[str, float]:
         return {
