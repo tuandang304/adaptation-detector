@@ -1836,7 +1836,7 @@ def add_yolo26s_kd(model: nn.Module) -> None:
     model._kd_box = YoloTeacherBox(
         s_chs=s_chs,
         t_chs=[128, 256, 512],
-        kaggle_ref="cietlak/adaptdet-teachers",
+        kaggle_ref="cietlak/adaptdet-teachers-pub",
         ckpt_name="yolo26s_bdd_s0_best.pt",
     )
 
@@ -1848,7 +1848,7 @@ def add_yolo26m_kd(model: nn.Module) -> None:
     model._kd_box = YoloTeacherBox(
         s_chs=s_chs,
         t_chs=[256, 512, 512],
-        kaggle_ref="cietlak/adaptdet-teachers",
+        kaggle_ref="cietlak/adaptdet-teachers-pub",
         ckpt_name="yolo26m_bdd_s0_best.pt",
     )
 
