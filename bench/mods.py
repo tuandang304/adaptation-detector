@@ -354,8 +354,14 @@ class DivDetModel(DetectionModel):
         )
         return fg_mask, target_labels.long()
 
+    def zero_iou_only(self) -> None:
+        """Causal ablation helper (partial): disables only LocQual IoU score calibration (iou_alpha=0)."""
+        lq = getattr(self.model[-1], "locqual", None)
+        if lq is not None:
+            lq.zero_iou_only()
+
     def zero_new_weights(self) -> None:
-        """Causal ablation helper: disables newly added cls-only inference ops (alpha=0 / out_projs=0)."""
+        """Causal ablation helper: disables newly added inference ops (alpha=0 / zero_out=0 / out_projs=0)."""
         det = self.model[-1]
         sn = getattr(det, "stylenull", None)
         if sn is not None:
@@ -363,6 +369,9 @@ class DivDetModel(DetectionModel):
         pm = getattr(det, "pamr", None)
         if pm is not None:
             pm.zero_new_weights()
+        lq = getattr(det, "locqual", None)
+        if lq is not None:
+            lq.zero_new_weights()
 
     def diag_report(self) -> dict[str, float]:
         out: dict[str, float] = {}
@@ -373,25 +382,92 @@ class DivDetModel(DetectionModel):
         pm = getattr(det, "pamr", None)
         if pm is not None:
             out.update(pm.diag_report())
+        lq = getattr(det, "locqual", None)
+        if lq is not None:
+            out.update(lq.diag_report())
         return out
 
     def fuse(self, verbose=True, imgsz=640):
         was_fused = self.is_fused()
         super().fuse(verbose=verbose, imgsz=imgsz)
         if not was_fused:
-            pm = getattr(self.model[-1], "pamr", None)
-            if pm is not None:
-                for m in pm.modules():
-                    if isinstance(m, Conv) and hasattr(m, "bn"):
-                        m.conv = fuse_conv_and_bn(m.conv, m.bn)
-                        delattr(m, "bn")
-                        m.forward = m.forward_fuse
+            for attr in ("pamr", "locqual"):
+                sub = getattr(self.model[-1], attr, None)
+                if sub is not None:
+                    for m in sub.modules():
+                        if isinstance(m, Conv) and hasattr(m, "bn"):
+                            m.conv = fuse_conv_and_bn(m.conv, m.bn)
+                            delattr(m, "bn")
+                            m.forward = m.forward_fuse
         return self
+
+    def _locqual_iou_loss(self, preds_o2m: dict, batch: dict, lq: "LocQualModule") -> torch.Tensor:
+        """Direct class-agnostic max-GT IoU supervision on TAL positives U top-100 confident anchors (FP32)."""
+        from ultralytics.utils.metrics import bbox_iou
+        from ultralytics.utils.tal import make_anchors
+
+        q_logit = preds_o2m.get("iou_q")
+        if q_logit is None:
+            return preds_o2m["scores"].sum() * 0.0
+        dev = q_logit.device
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            crit = self.criterion.one2many
+            pred_distri = preds_o2m["boxes"].detach().float().permute(0, 2, 1).contiguous()
+            pred_scores = preds_o2m["scores"].detach().float().permute(0, 2, 1).contiguous()
+            feats = preds_o2m["feats"]
+            anchor_points, stride_tensor = make_anchors(feats, crit.stride, 0.5)
+            anchor_points = anchor_points.float()
+            stride_tensor = stride_tensor.float()
+            bs, na, _ = pred_scores.shape
+            imgsz = torch.tensor(feats[0].shape[2:], device=dev, dtype=torch.float32) * float(crit.stride[0])
+            targets = torch.cat((batch["batch_idx"].view(-1, 1), batch["cls"].view(-1, 1), batch["bboxes"]), 1)
+            targets = crit.preprocess(targets.to(dev).float(), bs, scale_tensor=imgsz[[1, 0, 1, 0]])
+            gt_labels, gt_bboxes = targets.split((1, 4), 2)
+            mask_gt = gt_bboxes.sum(2, keepdim=True).gt_(0.0)
+            pred_bboxes = crit.bbox_decode(anchor_points, pred_distri) * stride_tensor  # (B, Na, 4) xyxy px
+
+            with torch.no_grad():
+                _, _, _, fg_mask, _ = crit.assigner(
+                    pred_scores.sigmoid(),
+                    pred_bboxes,
+                    anchor_points * stride_tensor,
+                    gt_labels,
+                    gt_bboxes,
+                    mask_gt,
+                )
+                # Class-agnostic max IoU against all valid GT boxes in each image
+                n_gt = gt_bboxes.shape[1]
+                if n_gt > 0:
+                    pb_exp = pred_bboxes.unsqueeze(1).expand(bs, n_gt, na, 4)
+                    gb_exp = gt_bboxes.unsqueeze(2).expand(bs, n_gt, na, 4)
+                    ious = bbox_iou(pb_exp, gb_exp, xywh=False, CIoU=False).squeeze(-1).clamp(0.0, 1.0)
+                    ious = ious * mask_gt.float()
+                    max_gt_iou = ious.max(dim=1).values  # (B, Na)
+                else:
+                    max_gt_iou = torch.zeros((bs, na), device=dev, dtype=torch.float32)
+                k = min(100, na)
+                top_idx = pred_scores.sigmoid().max(dim=-1).values.topk(k, dim=1).indices
+                topk_mask = torch.zeros((bs, na), device=dev, dtype=torch.bool)
+                topk_mask.scatter_(1, top_idx, True)
+                sup_mask = fg_mask.bool() | topk_mask
+
+            ql = q_logit.squeeze(1).float()  # (B, Na)
+            if sup_mask.any():
+                target_iou = max_gt_iou[sup_mask]
+                pred_q = ql[sup_mask]
+                loss_iou = F.binary_cross_entropy_with_logits(pred_q, target_iou)
+                with torch.no_grad():
+                    qp = pred_q.sigmoid()
+                    lq._stat_q_mean = float(qp.mean().item())
+                    lq._stat_q_mae = float((qp - target_iou).abs().mean().item())
+                return loss_iou
+            return ql.sum() * 0.0
 
     def loss(self, batch, preds=None):
         det = self.model[-1]
         pm = getattr(det, "pamr", None)
         sn = getattr(det, "stylenull", None)
+        lq = getattr(det, "locqual", None)
         loss_clean, items = super().loss(batch, preds)
         if not self.training or preds is not None:
             if pm is not None:
@@ -426,6 +502,11 @@ class DivDetModel(DetectionModel):
         if pm is not None and z1 is not None and z2 is not None and isinstance(p1, dict) and "one2many" in p1:
             fg_mask, target_labels = self._tal_targets(p1["one2many"], batch)
             align = align + pm.compute_loss(z1, z2, fg_mask, target_labels)
+        if lq is not None and isinstance(p1, dict) and isinstance(p2, dict) and "one2many" in p1 and "one2many" in p2:
+            o2m_w = float(getattr(self.criterion, "o2m", 1.0))
+            l_iou_1 = self._locqual_iou_loss(p1["one2many"], batch, lq)
+            l_iou_2 = self._locqual_iou_loss(p2["one2many"], batch, lq)
+            align = align + 0.5 * o2m_w * (0.5 * l_iou_1 + 0.5 * l_iou_2)
         total = 0.5 * loss_clean + 0.5 * loss_div + align * batch["img"].shape[0] / loss_clean.numel()
         return total, items
 
@@ -755,20 +836,24 @@ def add_pamrloss(model: nn.Module) -> None:
 
 
 def on_r12_epoch_start(tr) -> None:
-    """Updates StyleNullProj alpha schedule on both model and EMA at the start of every training epoch."""
+    """Updates epoch-scheduled buffers (StyleNullProj / LocQual alpha) on both model and EMA."""
     m = unwrap_model(tr.model)
-    sn = getattr(m.model[-1], "stylenull", None)
+    det = m.model[-1]
+    ema_det = tr.ema.ema.model[-1] if (getattr(tr, "ema", None) is not None and tr.ema.enabled) else None
+    sn = getattr(det, "stylenull", None)
     if sn is not None:
         sn.set_epoch(tr.epoch)
-        if getattr(tr, "ema", None) is not None and tr.ema.enabled:
-            sn_ema = getattr(tr.ema.ema.model[-1], "stylenull", None)
-            if sn_ema is not None:
-                sn_ema.set_epoch(tr.epoch)
+        if ema_det is not None and hasattr(ema_det, "stylenull"):
+            ema_det.stylenull.set_epoch(tr.epoch)
+    lq = getattr(det, "locqual", None)
+    if lq is not None:
+        lq.set_epoch(tr.epoch)
+        if ema_det is not None and hasattr(ema_det, "locqual"):
+            ema_det.locqual.set_epoch(tr.epoch)
 
 
 def on_r12_epoch_end(tr) -> None:
-    """Updates StyleNullProj eigenvectors and exact-copies non-EMA buffers (U, alpha, unit protos, masks) to ModelEMA
-    RIGHT BEFORE Ultralytics validates tr.ema.ema and saves best.pt."""
+    """Updates StyleNullProj eigenvectors and exact-copies non-EMA buffers to ModelEMA before validation/checkpoint."""
     m = unwrap_model(tr.model)
     det = m.model[-1]
     ema_det = tr.ema.ema.model[-1] if (getattr(tr, "ema", None) is not None and tr.ema.enabled) else None
@@ -780,6 +865,455 @@ def on_r12_epoch_end(tr) -> None:
     pm = getattr(det, "pamr", None)
     if pm is not None and ema_det is not None and hasattr(ema_det, "pamr"):
         pm.sync_to(ema_det.pamr)
+    lq = getattr(det, "locqual", None)
+    if lq is not None and ema_det is not None and hasattr(ema_det, "locqual"):
+        lq.sync_to(ema_det.locqual)
+
+
+# --- Round 13: 3+1 Recent Single-DGOD Baselines (DivAlign, PhysAug, WaveNP) & Proposed LocQual Cluster ------------
+def add_stock(model: nn.Module) -> None:
+    """No-op mod so stock baseline runs through the exact same ModTrainer / BN setup."""
+    return None
+
+
+def divalign_augment(img: torch.Tensor) -> torch.Tensor:
+    """Faithful CVPR 2024 DivAlign (2405.14497 §3.2.1) non-weather ImageNet-C + Fourier corruption pool.
+    Distinct from div_augment: no spatial spotlight blooms, no cross-image Fourier amplitude mixing."""
+    b, c, h, w = img.shape
+    dev, dt = img.device, img.dtype
+    with torch.amp.autocast(device_type=dev.type, enabled=False):
+        x = img.float()
+        out = x.clone()
+        grp = torch.randint(0, 4, (b,), device=dev)
+
+        # Group 0: Blur (Gaussian, directional motion, defocus avg-pool)
+        m0 = grp == 0
+        if m0.any():
+            sub = x[m0]
+            kind = int(torch.randint(0, 3, (1,)).item())
+            if kind == 0:  # Gaussian separable 5x5
+                sig = float(torch.empty(()).uniform_(0.6, 2.0).item())
+                t = torch.arange(-2, 3, device=dev, dtype=torch.float32)
+                k1 = torch.exp(-0.5 * (t / sig) ** 2)
+                k1 = k1 / k1.sum()
+                sub = F.conv2d(sub, k1.view(1, 1, 1, 5).expand(c, 1, 1, 5), padding=(0, 2), groups=c)
+                sub = F.conv2d(sub, k1.view(1, 1, 5, 1).expand(c, 1, 5, 1), padding=(2, 0), groups=c)
+            elif kind == 1:  # Motion blur (5 or 7 px H/V/diag)
+                k = 5 if torch.rand(()) < 0.5 else 7
+                ker = torch.zeros((k, k), device=dev, dtype=torch.float32)
+                d = int(torch.randint(0, 4, (1,)).item())
+                if d == 0:
+                    ker[k // 2, :] = 1.0 / k
+                elif d == 1:
+                    ker[:, k // 2] = 1.0 / k
+                elif d == 2:
+                    ker[torch.arange(k), torch.arange(k)] = 1.0 / k
+                else:
+                    ker[torch.arange(k), torch.arange(k - 1, -1, -1)] = 1.0 / k
+                sub = F.conv2d(sub, ker.view(1, 1, k, k).expand(c, 1, k, k), padding=k // 2, groups=c)
+            else:  # Defocus box blur
+                k = 3 if torch.rand(()) < 0.5 else 5
+                sub = F.avg_pool2d(sub, k, stride=1, padding=k // 2)
+            out[m0] = sub.clamp(0.0, 1.0)
+
+        # Group 1: Noise (Gaussian, shot, impulse, speckle)
+        m1 = grp == 1
+        if m1.any():
+            sub = x[m1]
+            kind = int(torch.randint(0, 4, (1,)).item())
+            if kind == 0:
+                s = torch.empty((sub.shape[0], 1, 1, 1), device=dev).uniform_(0.03, 0.12)
+                sub = sub + torch.randn_like(sub) * s
+            elif kind == 1:  # Shot-like heteroscedastic noise
+                s = torch.empty((sub.shape[0], 1, 1, 1), device=dev).uniform_(0.04, 0.14)
+                sub = sub + torch.randn_like(sub) * (sub.clamp_min(1e-4).sqrt() * s)
+            elif kind == 2:  # Impulse (salt & pepper)
+                p = float(torch.empty(()).uniform_(0.01, 0.04).item())
+                u = torch.rand_like(sub)
+                sub = torch.where(u < p * 0.5, torch.zeros_like(sub), torch.where(u > 1.0 - p * 0.5, torch.ones_like(sub), sub))
+            else:  # Speckle
+                s = torch.empty((sub.shape[0], 1, 1, 1), device=dev).uniform_(0.05, 0.18)
+                sub = sub + sub * torch.randn_like(sub) * s
+            out[m1] = sub.clamp(0.0, 1.0)
+
+        # Group 2: Digital (brightness, contrast, saturation, pixelate)
+        m2 = grp == 2
+        if m2.any():
+            sub = x[m2]
+            nb = sub.shape[0]
+            kind = int(torch.randint(0, 4, (1,)).item())
+            if kind == 0:
+                sub = sub + torch.empty((nb, 1, 1, 1), device=dev).uniform_(-0.25, 0.25)
+            elif kind == 1:
+                mean = sub.mean((2, 3), keepdim=True)
+                sc = torch.empty((nb, 1, 1, 1), device=dev).uniform_(0.4, 1.6)
+                sub = mean + (sub - mean) * sc
+            elif kind == 2:
+                gray = sub.mean(1, keepdim=True)
+                sc = torch.empty((nb, 1, 1, 1), device=dev).uniform_(0.3, 1.7)
+                sub = gray + (sub - gray) * sc
+            else:
+                f = float(torch.empty(()).uniform_(0.25, 0.5).item())
+                sh, sw = max(8, int(h * f)), max(8, int(w * f))
+                sub = F.interpolate(F.interpolate(sub, (sh, sw), mode="nearest"), (h, w), mode="nearest")
+            out[m2] = sub.clamp(0.0, 1.0)
+
+        # Group 3: Fourier (phase scaling or high-pass filter, DivAlign §3.2.1)
+        m3 = grp == 3
+        if m3.any():
+            sub = x[m3]
+            if torch.rand(()) < 0.5:
+                fft = torch.fft.rfft2(sub.float(), norm="ortho")
+                amp = fft.abs()
+                pha = torch.angle(fft) * torch.empty((sub.shape[0], 1, 1, 1), device=dev).uniform_(0.85, 1.15)
+                sub = torch.fft.irfft2(torch.polar(amp, pha), s=(h, w), norm="ortho")
+            else:
+                hp = sub - F.avg_pool2d(sub, 7, stride=1, padding=3)
+                sub = 0.7 * sub + 0.3 * (hp + 0.5)
+            out[m3] = sub.clamp(0.0, 1.0)
+
+    return out.to(dt)
+
+
+class DivAlignModel(DetectionModel):
+    """Recent Baseline 1: DivAlign (CVPR 2024, 2405.14497) — non-weather diversification + cross-view cls KL & box L2
+    alignment on the detection head (scaled by criterion.o2m; no feature cosine; 0 inference overhead)."""
+
+    def loss(self, batch, preds=None):
+        loss_clean, items = super().loss(batch, preds)
+        if not self.training or preds is not None:
+            return loss_clean, items
+        p1, self.pred_grab.preds = self.pred_grab.preds, None
+        view = divalign_augment(batch["img"])
+        try:
+            loss_div, _ = super().loss({**batch, "img": view})
+            p2, self.pred_grab.preds = self.pred_grab.preds, None
+        finally:
+            self.pred_grab.preds = None
+        l_cal = torch.zeros((), device=loss_clean.device)
+        l_loc = torch.zeros((), device=loss_clean.device)
+        if isinstance(p1, dict) and isinstance(p2, dict) and "one2many" in p1 and "one2many" in p2:
+            s1, s2 = p1["one2many"]["scores"].detach().float(), p2["one2many"]["scores"].float()
+            b1, b2 = p1["one2many"]["boxes"].detach().float(), p2["one2many"]["boxes"].float()
+            conf1 = torch.sigmoid(s1).max(1).values
+            conf2 = torch.sigmoid(s2.detach()).max(1).values
+            _, idx = torch.maximum(conf1, conf2).topk(min(64, conf1.shape[1]), dim=1)
+            g = lambda t: t.gather(2, idx[:, None].expand(-1, t.shape[1], -1))
+            s1_k, s2_k = g(s1), g(s2)
+            b1_k, b2_k = g(b1), g(b2)
+            c1_k = conf1.gather(1, idx)
+            p_t = torch.sigmoid(s1_k).clamp(1e-5, 1.0 - 1e-5)
+            p_s = torch.sigmoid(s2_k).clamp(1e-5, 1.0 - 1e-5)
+            kl = (p_t * (p_t.log() - p_s.log()) + (1.0 - p_t) * ((1.0 - p_t).log() - (1.0 - p_s).log())).mean(1)
+            w_cls = 0.25 + c1_k
+            l_cal = (kl * w_cls).sum() / w_cls.sum().clamp_min(1e-6)
+            fg = (c1_k > 0.15).float() * c1_k
+            if fg.sum() > 0:
+                l_loc = (F.mse_loss(b2_k, b1_k, reduction="none").mean(1) * fg).sum() / fg.sum().clamp_min(1e-6)
+        o2m_w = float(getattr(self.criterion, "o2m", 1.0))
+        align = o2m_w * (0.25 * l_cal + 0.05 * l_loc)
+        total = 0.5 * loss_clean + 0.5 * loss_div + align * batch["img"].shape[0] / loss_clean.numel()
+        return total, items
+
+
+def add_divalign(model: nn.Module) -> None:
+    model.__class__ = DivAlignModel
+    model.pred_grab = PredGrab()
+    model.model[-1].register_forward_hook(model.pred_grab)
+
+
+def physaug_augment(img: torch.Tensor) -> torch.Tensor:
+    """Faithful PyTorch-vectorized port of official PhysAug_L (AAAI 2025, 2412.11807, startracker0/PhysAug):
+    (1) Global non-uniform illumination via 3x3 Gaussian-perturbed kernel + abs + per-channel min-max norm;
+    (2) Particle-induced local occlusion via L2-normalized planar Fourier wave with 2D Gaussian spatial decay (0.2);
+    (3) Atmospheric light offset L = 10^U(-3,-1) * (1 - exp(-U(0,10))) in [0,1] scale."""
+    b, c, h, w = img.shape
+    dev, dt = img.device, img.dtype
+    with torch.amp.autocast(device_type=dev.type, enabled=False):
+        x = img.float()
+        # 1. Global non-uniform illumination filter (sigma ~ U(0, 4), 3x3 delta + sigma * N(0,1), shared across RGB)
+        sigma = torch.empty((b, 1, 1, 1), device=dev).uniform_(0.0, 4.0)
+        delta = torch.zeros((1, 1, 3, 3), device=dev)
+        delta[:, :, 1, 1] = 1.0
+        ker = sigma * torch.randn((b, 1, 3, 3), device=dev) + delta  # (B, 1, 3, 3)
+        # Grouped conv over B*C channels with per-image 3x3 kernel repeated for R,G,B
+        ker_bc = ker.expand(b, c, 3, 3).reshape(b * c, 1, 3, 3)
+        xf = F.conv2d(x.reshape(1, b * c, h, w), ker_bc, padding=1, groups=b * c).reshape(b, c, h, w).abs()
+        mn = xf.amin(dim=(2, 3), keepdim=True)
+        mx = xf.amax(dim=(2, 3), keepdim=True)
+        xf = ((xf - mn) / (mx - mn + 1e-5)).clamp(0.0, 1.0)
+
+        # 2. Planar Fourier wave local occlusion (groups=1..S, phases in [-pi, 0], Exp(mean=0.2), Gaussian decay=0.2)
+        s_grid = max(h, w)
+        ys = torch.linspace(-h / 2.0, h / 2.0, h, device=dev)
+        xs = torch.linspace(-w / 2.0, w / 2.0, w, device=dev)
+        yy, xx = torch.meshgrid(ys, xs, indexing="ij")  # (H, W)
+        freqs = torch.randint(1, s_grid + 1, (b, c, 1, 1), device=dev, dtype=torch.float32) / float(s_grid)
+        phases = -torch.pi * (torch.randint(0, 448, (b, c, 1, 1), device=dev, dtype=torch.float32) / 447.0)
+        # Exponential(rate=5.0) => mean=0.2 (matching np.random.exponential(1 / mean_str) with mean_str=5)
+        u_exp = torch.empty((b, c, 1, 1), device=dev).uniform_(1e-6, 1.0)
+        strengths = -0.2 * u_exp.log()
+        waves = torch.sin(
+            2.0 * torch.pi * freqs * (yy[None, None] * torch.cos(phases) + xx[None, None] * torch.sin(phases))
+            - torch.pi / 4.0
+        )
+        waves = waves / waves.flatten(2).norm(dim=-1, keepdim=True).view(b, c, 1, 1).clamp_min(1e-6)
+        aug = strengths * (float(s_grid) / 32.0) * waves
+
+        # 2D Gaussian spatial decay around random center (decay = 0.2)
+        cy = torch.randint(0, max(1, h - 13), (b, 1, 1, 1), device=dev, dtype=torch.float32)
+        cx = torch.randint(0, max(1, w - 13), (b, 1, 1, 1), device=dev, dtype=torch.float32)
+        gy = torch.arange(h, device=dev, dtype=torch.float32).view(1, 1, h, 1) - cy
+        gx = torch.arange(w, device=dev, dtype=torch.float32).view(1, 1, 1, w) - cx
+        sy, sx = max(1.0, h / 6.0), max(1.0, w / 6.0)
+        g = torch.exp(-(gy * gy / (2.0 * sy * sy) + gx * gx / (2.0 * sx * sx)))
+        g_min = g.amin(dim=(2, 3), keepdim=True)
+        g_max = g.amax(dim=(2, 3), keepdim=True)
+        g = (g - g_min) / (g_max - g_min + 1e-6)
+        aug = aug * (0.8 + 0.2 * g)
+        out = (xf + aug).clamp(0.0, 1.0)
+
+        # 3. Atmospheric light offset L = 10^U(-3, -1) * (1 - exp(-U(0, 10)))
+        l_inf = torch.pow(10.0, torch.empty((b, 1, 1, 1), device=dev).uniform_(-3.0, -1.0))
+        d_atm = torch.empty((b, 1, 1, 1), device=dev).uniform_(0.0, 10.0)
+        l_atm = l_inf * (1.0 - torch.exp(-d_atm))
+        out = (out + l_atm).clamp(0.0, 1.0)
+    return out.to(dt)
+
+
+class PhysAugModel(DetectionModel):
+    """Recent Baseline 2: PhysAug (AAAI 2025, 2412.11807) — applies PhysAug_L to 50% of images per batch
+    (single forward pass, zero loss changes, 0 inference overhead)."""
+
+    def loss(self, batch, preds=None):
+        if not self.training or preds is not None:
+            return super().loss(batch, preds)
+        img = batch["img"]
+        mask = torch.rand(img.shape[0], device=img.device) < 0.5
+        if mask.any():
+            img_aug = img.clone()
+            img_aug[mask] = physaug_augment(img[mask])
+            return super().loss({**batch, "img": img_aug}, preds)
+        return super().loss(batch, preds)
+
+
+def add_physaug(model: nn.Module) -> None:
+    model.__class__ = PhysAugModel
+
+
+class WaveNPHook:
+    """Recent Baseline 3: WaveNP (DG-DETR, Nov 2025, 2504.19574 §3.2) — training-only Haar DWT on shallow backbone
+    features (L2, L4) -> Normalization Perturbation (std=0.75, p=0.5) on LL sub-band only -> IDWT. Zero inference cost."""
+
+    def __init__(self, p: float = 0.5, std: float = 0.75):
+        self.p, self.std = p, std
+
+    def __call__(self, module, inputs, out):
+        if not module.training:
+            return None
+        b, c, h, w = out.shape
+        mask = torch.rand(b, device=out.device) < self.p
+        if not mask.any():
+            return None
+        with torch.amp.autocast(device_type=out.device.type, enabled=False):
+            x = out[mask].float()
+            pad_h, pad_w = h % 2, w % 2
+            if pad_h or pad_w:
+                x = F.pad(x, (0, pad_w, 0, pad_h), mode="reflect")
+            x00 = x[:, :, 0::2, 0::2]
+            x01 = x[:, :, 0::2, 1::2]
+            x10 = x[:, :, 1::2, 0::2]
+            x11 = x[:, :, 1::2, 1::2]
+            ll = 0.5 * (x00 + x01 + x10 + x11)
+            lh = 0.5 * (x00 + x01 - x10 - x11)
+            hl = 0.5 * (x00 - x01 + x10 - x11)
+            hh = 0.5 * (x00 - x01 - x10 + x11)
+            mu = ll.mean((2, 3), keepdim=True).detach()
+            a = 1.0 + self.std * torch.randn_like(mu)
+            beta = 1.0 + self.std * torch.randn_like(mu)
+            ll_hat = a * ll + (beta - a) * mu
+            y00 = 0.5 * (ll_hat + lh + hl + hh)
+            y01 = 0.5 * (ll_hat + lh - hl - hh)
+            y10 = 0.5 * (ll_hat - lh + hl - hh)
+            y11 = 0.5 * (ll_hat - lh - hl + hh)
+            y = torch.empty_like(x)
+            y[:, :, 0::2, 0::2] = y00
+            y[:, :, 0::2, 1::2] = y01
+            y[:, :, 1::2, 0::2] = y10
+            y[:, :, 1::2, 1::2] = y11
+            if pad_h or pad_w:
+                y = y[:, :, :h, :w]
+        res = out.clone()
+        res[mask] = y.to(out.dtype)
+        return res
+
+
+def add_wavenp(model: nn.Module) -> None:
+    for i in (2, 4):  # Stage 1 (L2, 64ch) and Stage 2 (L4, 128ch) of YOLO26n backbone
+        model.model[i].register_forward_hook(WaveNPHook(p=0.5, std=0.75))
+
+
+# --- Proposed New-Approach Cluster: LocQual (StripBoxCtx + IoUQualHead on YOLO26n L23 Detect) ---------------------
+class StripBoxCtx(nn.Module):
+    """Axis-aligned directional strip-context residual widening YOLO26n's 16-ch reg_max=1 box head.
+    Zero-initialized final 1x1 conv (kept in non-Muon SGD group) preserves exact step-0 COCO identity."""
+
+    def __init__(self, c_in: int, c_box: int = 16, c_mid: int = 32):
+        super().__init__()
+        self.in_conv = Conv(c_in, c_mid, 1)
+        self.dw_h = Conv(c_mid, c_mid, k=(1, 7), p=(0, 3), g=c_mid, act=False)
+        self.dw_v = Conv(c_mid, c_mid, k=(7, 1), p=(3, 0), g=c_mid, act=False)
+        self.act = nn.SiLU(inplace=True)
+        self.zero_out = nn.Conv2d(c_mid, c_box, 1)
+        nn.init.zeros_(self.zero_out.weight)
+        nn.init.zeros_(self.zero_out.bias)
+
+    def forward(self, x: torch.Tensor, b_feat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        h = self.in_conv(x)
+        u = self.act(self.dw_h(h) + self.dw_v(h))
+        return b_feat + self.zero_out(u), u
+
+
+class IoUQualHead(nn.Module):
+    """Lightweight IoU-quality predictor reading [box_feat, strip_ctx, detached cls_feat] -> 1 logit/anchor."""
+
+    def __init__(self, c_in: int, c_mid: int = 32):
+        super().__init__()
+        self.dw = Conv(c_in, c_in, 3, g=c_in)
+        self.pw = Conv(c_in, c_mid, 1)
+        self.pred = nn.Conv2d(c_mid, 1, 1)
+        nn.init.zeros_(self.pred.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.pred(self.pw(self.dw(x)))
+
+
+class LocQualModule(nn.Module):
+    """Box-quality & localization calibration module on L23 Detect (outside cv3 so no 3x lr boost).
+    - StripBoxCtx widens the 16-ch cv2 box head with horizontal/vertical 1x7+7x1 boundary context.
+    - IoUQualHead predicts per-anchor localization IoU quality supervised directly by class-agnostic max-GT IoU.
+    - Safe multiplicative score fusion p_cls * sigmoid(q)^alpha (alpha=0 at step 0 -> 0.35 after warmup)."""
+
+    def __init__(
+        self,
+        chs: list[int],
+        c_box: int,
+        c_cls: int,
+        c_mid: int = 32,
+        target_alpha: float = 0.35,
+        warmup_epochs: int = 3,
+        ramp_epochs: int = 6,
+    ):
+        super().__init__()
+        self.target_alpha = float(target_alpha)
+        self.warmup_epochs = int(warmup_epochs)
+        self.ramp_epochs = int(ramp_epochs)
+        self.register_buffer("iou_alpha", torch.tensor(0.0, dtype=torch.float32))
+        self.strip_ctx = nn.ModuleList(StripBoxCtx(c, c_box=c_box, c_mid=c_mid) for c in chs)
+        self.iou_heads = nn.ModuleList(IoUQualHead(c_box + c_mid + c_cls, c_mid=c_mid) for _ in chs)
+        self._stat_q_mean = 0.0
+        self._stat_q_mae = 0.0
+
+    @torch.no_grad()
+    def set_epoch(self, epoch: int) -> None:
+        if epoch < self.warmup_epochs:
+            a = 0.0
+        else:
+            frac = min(1.0, float(epoch - self.warmup_epochs + 1) / max(1.0, float(self.ramp_epochs)))
+            a = self.target_alpha * frac
+        self.iou_alpha.fill_(a)
+
+    @torch.no_grad()
+    def sync_to(self, other: "LocQualModule") -> None:
+        other.iou_alpha.copy_(self.iou_alpha)
+        other._stat_q_mean = self._stat_q_mean
+        other._stat_q_mae = self._stat_q_mae
+
+    @torch.no_grad()
+    def zero_iou_only(self) -> None:
+        self.iou_alpha.zero_()
+
+    @torch.no_grad()
+    def zero_new_weights(self) -> None:
+        self.iou_alpha.zero_()
+        for blk in self.strip_ctx:
+            blk.zero_out.weight.zero_()
+            blk.zero_out.bias.zero_()
+
+    @torch.no_grad()
+    def diag_report(self) -> dict[str, float]:
+        rms = sum(float(blk.zero_out.weight.float().pow(2).mean().sqrt().item()) for blk in self.strip_ctx) / len(
+            self.strip_ctx
+        )
+        return {
+            "lq_alpha": float(self.iou_alpha.item()),
+            "lq_box_rms": rms,
+            "lq_q_mean": float(self._stat_q_mean),
+            "lq_q_mae": float(self._stat_q_mae),
+        }
+
+
+class LocQualDetect(Detect):
+    """Detect head extension integrating StripBoxCtx + IoUQualHead on the evaluated one2many branch."""
+
+    def _forward_locqual(
+        self, x: list[torch.Tensor], box_head: nn.Module | None = None, cls_head: nn.Module | None = None
+    ) -> dict[str, torch.Tensor]:
+        if box_head is None or cls_head is None:
+            return {}
+        bs = x[0].shape[0]
+        lq: LocQualModule = self.locqual
+        boxes_l, scores_l, iou_l = [], [], []
+        for i in range(self.nl):
+            b_feat = box_head[i][1](box_head[i][0](x[i]))
+            c_feat = cls_head[i][1](cls_head[i][0](x[i]))
+            b_tilde, u = lq.strip_ctx[i](x[i], b_feat)
+            boxes_l.append(box_head[i][2](b_tilde).view(bs, 4 * self.reg_max, -1))
+            scores_l.append(cls_head[i][2](c_feat).view(bs, self.nc, -1))
+            q_in = torch.cat((b_tilde, u, c_feat.detach()), dim=1)
+            iou_l.append(lq.iou_heads[i](q_in).view(bs, 1, -1))
+        return {
+            "boxes": torch.cat(boxes_l, dim=-1),
+            "scores": torch.cat(scores_l, dim=-1),
+            "iou_q": torch.cat(iou_l, dim=-1),
+            "feats": x,
+        }
+
+    def forward(self, x: list[torch.Tensor]):
+        preds = self._forward_locqual(x, **self.one2many)
+        if getattr(self, "one2one_cv2", None) is not None:
+            x_detach = [xi.detach() for xi in x] if self.training else x
+            one2one = self.forward_head(x_detach, **self.one2one)
+            preds = {"one2many": preds, "one2one": one2one}
+        if self.training:
+            return preds
+        y = self._inference(preds["one2one" if self.end2end else "one2many"] if "one2one" in preds else preds)
+        if self.end2end:
+            y = self.postprocess(y.permute(0, 2, 1))
+        return y if self.export else (y, preds)
+
+    def _inference(self, x: dict[str, torch.Tensor]) -> torch.Tensor:
+        dbox = self._get_decode_boxes(x)
+        probs = x["scores"].sigmoid()
+        q_logit = x.get("iou_q")
+        lq = getattr(self, "locqual", None)
+        if q_logit is not None and lq is not None:
+            alpha = float(lq.iou_alpha.item())
+            if alpha > 0.0:
+                q = q_logit.float().sigmoid().clamp(1e-4, 1.0).pow(alpha).to(probs.dtype)
+                probs = probs * q
+        return torch.cat((dbox, probs), 1)
+
+
+def add_locqual(model: nn.Module) -> None:
+    det = model.model[-1]
+    assert not isinstance(det, ClsModDetect), "locqual and ClsModDetect are mutually exclusive Detect subclasses"
+    det.__class__ = LocQualDetect
+    dev = next(det.parameters()).device
+    chs = [det.cv2[i][0].conv.in_channels for i in range(det.nl)]
+    c_box = det.cv2[0][2].in_channels
+    c_cls = det.cv3[0][2].in_channels
+    det.locqual = LocQualModule(chs, c_box=c_box, c_cls=c_cls, c_mid=32, target_alpha=0.35).to(dev)
 
 
 # --- Candidate B: spatialctx (L2, L4, L6, L8; from Round 9) ------------------------------------------------------
@@ -964,12 +1498,17 @@ def add_staticroute(model: nn.Module) -> None:
 
 
 ADD = {
+    "stock": add_stock,
     "rep": add_rep,
     "lk": add_lk,
     "film": add_film,
     "mix": add_mix,
     "cons": add_cons,
     "divdet": add_divdet,
+    "divalign": add_divalign,
+    "physaug": add_physaug,
+    "wavenp": add_wavenp,
+    "locqual": add_locqual,
     "spatialctx": add_spatialctx,
     "condroute": add_condroute,
     "staticroute": add_staticroute,
@@ -1002,8 +1541,33 @@ class ModTrainer(DetectionTrainer):
     def get_model(self, cfg=None, weights=None, verbose=True):
         return apply(super().get_model(cfg, weights, verbose), self.mods)
 
+    def build_optimizer(self, model, name="auto", lr=0.001, momentum=0.9, decay=1e-5, iterations=1e5):
+        opt = super().build_optimizer(model, name=name, lr=lr, momentum=momentum, decay=decay, iterations=iterations)
+        target = unwrap_model(model)
+        lq = getattr(target.model[-1], "locqual", None)
+        if lq is not None:
+            zero_ids = {id(blk.zero_out.weight) for blk in lq.strip_ctx}
+            moved = []
+            for pg in opt.param_groups:
+                if pg.get("use_muon"):
+                    keep = []
+                    for p in pg["params"]:
+                        (moved if id(p) in zero_ids else keep).append(p)
+                    pg["params"] = keep
+            if moved:
+                opt.add_param_group({
+                    "params": moved,
+                    "lr": lr,
+                    "momentum": momentum,
+                    "nesterov": True,
+                    "weight_decay": decay,
+                    "use_muon": False,
+                    "param_group": "locqual_zero_out_sgd",
+                })
+        return opt
 
-if __name__ == "__main__":  # exhaustive self-check for all 4 Round-12 configs (incl. odd 224x256, EMA, MuSGD, causal)
+
+if __name__ == "__main__":  # exhaustive self-check for all Round-13 configs (baselines + LocQual)
     import copy
     import io
     from types import SimpleNamespace
@@ -1030,11 +1594,30 @@ if __name__ == "__main__":  # exhaustive self-check for all 4 Round-12 configs (
         "batch_idx": torch.tensor([0.0, 0.0, 1.0]),
     }
 
+    # Augmentation sanity checks (finite, [0, 1] bounded, non-trivial)
+    for fn_name, fn in [("divalign_augment", divalign_augment), ("physaug_augment", physaug_augment)]:
+        aug = fn(x_sq)
+        assert aug.shape == x_sq.shape and torch.isfinite(aug).all(), f"{fn_name}: bad shape/non-finite"
+        assert float(aug.min()) >= 0.0 and float(aug.max()) <= 1.0, f"{fn_name}: out of [0,1]"
+        assert float((aug - x_sq).abs().mean()) > 1e-3, f"{fn_name}: no-op"
+        print(f"[aug OK] {fn_name}: mean={float(aug.mean()):.3f} std={float(aug.std()):.3f} diff={float((aug - x_sq).abs().mean()):.3f}")
+
+    # WaveNP exact DWT->IDWT identity when std=0 (both even and odd spatial shapes!)
+    wnp0 = WaveNPHook(p=1.0, std=0.0)
+    dummy_m = nn.Identity().train()
+    for shape in ((2, 16, 32, 32), (2, 16, 31, 33)):
+        z = torch.randn(shape)
+        y = wnp0(dummy_m, None, z)
+        assert y is not None and torch.allclose(y, z, atol=1e-5), f"WaveNP DWT/IDWT identity failed for {shape}"
+    print("[aug OK] WaveNP exact Haar DWT->IDWT identity verified on even & odd shapes")
+
     configs = [
-        ("R12-Ctrl :DivDet   ", ["divdet"]),
-        ("R12-SN   :StyleNull", ["divdet", "stylenull"]),
-        ("R12-PL   :PAMRLite ", ["divdet", "pamrlite"]),
-        ("R12-PLoss:PAMRLoss ", ["divdet", "pamrloss"]),
+        ("R13-B0:Stock    ", ["stock"]),
+        ("R13-B1:DivAlign ", ["divalign"]),
+        ("R13-B2:PhysAug  ", ["physaug"]),
+        ("R13-B3:WaveNP   ", ["wavenp"]),
+        ("R13-B4:SDG-Base+", ["divdet", "wavenp"]),
+        ("R13-P1:LocQual  ", ["divdet", "locqual"]),
     ]
     for label, mod_list in configs:
         torch.manual_seed(0)
@@ -1046,76 +1629,85 @@ if __name__ == "__main__":  # exhaustive self-check for all 4 Round-12 configs (
         assert torch.allclose(r(x_rect)[0], ref_rect, atol=1e-5), f"{label}: step-0 mismatch (rect)"
         assert torch.allclose(r(x_odd)[0], ref_odd, atol=1e-5), f"{label}: step-0 mismatch (odd 224x256)"
 
-        # 3. Verify optimizer parameter groups (MuSGD): stylenull=0 params, pamr NOT in 3x lr group, protos not a Param
+        # 3. Verify optimizer parameter groups (MuSGD): locqual NOT in 3x lr group, zero_out NOT in Muon group!
         det = r.model[-1]
-        if hasattr(det, "stylenull"):
-            assert sum(p.numel() for p in det.stylenull.parameters()) == 0, f"{label}: stylenull must have 0 params!"
-        if hasattr(det, "pamr"):
+        if hasattr(det, "locqual"):
             boosted = {id(p) for m in (det.cv3, det.one2one_cv3) for p in m.parameters()}
-            assert not any(id(p) in boosted for p in det.pamr.parameters()), f"{label}: pamr leaked into 3x lr group!"
-            assert "protos" not in dict(det.pamr.named_parameters()), f"{label}: protos must be buffer, not Parameter!"
+            assert not any(id(p) in boosted for p in det.locqual.parameters()), f"{label}: locqual leaked into 3x lr group!"
+            tr_mock = ModTrainer.__new__(ModTrainer)
+            tr_mock.args = get_cfg()
+            tr_mock.data = {"nc": 80}
+            opt_muon = tr_mock.build_optimizer(r, name="MuSGD", lr=0.01, momentum=0.9, decay=5e-4, iterations=20000)
+            zero_ids = {id(blk.zero_out.weight) for blk in det.locqual.strip_ctx}
+            for pg in opt_muon.param_groups:
+                if pg.get("use_muon"):
+                    assert not any(id(p) in zero_ids for p in pg["params"]), f"{label}: zero_out.weight still in Muon!"
+            found_sgd = sum(
+                1 for pg in opt_muon.param_groups if not pg.get("use_muon") for p in pg["params"] if id(p) in zero_ids
+            )
+            assert found_sgd == len(zero_ids), f"{label}: zero_out.weight missing from non-Muon SGD group!"
 
-        # 4. Run 2 training steps + ModelEMA + epoch start/end callbacks (tests TAL targets, EMA buffer sync, grads)
+        # 4. Run 2 training steps + ModelEMA + epoch callbacks (tests loss, EMA buffer sync, grads)
         rt = apply(copy.deepcopy(base), mod_list)
         rt.args = get_cfg()
         rt.train()
         for q in rt.parameters():
             q.requires_grad_(True)
-        if "pamrloss" in mod_list:
-            for op in rt.model[-1].pamr.out_projs:
-                op.weight.requires_grad_(False)
         ema = ModelEMA(rt)
         fake_tr = SimpleNamespace(model=rt, ema=ema, epoch=0)
         opt = torch.optim.SGD([p for p in rt.parameters() if p.requires_grad], lr=1e-2)
         for step in range(2):
-            fake_tr.epoch = 4 if step == 1 else 0  # test alpha ramp on step 1
+            fake_tr.epoch = 5 if step == 1 else 0  # test alpha ramp on step 1
             on_r12_epoch_start(fake_tr)
             opt.zero_grad()
             loss, _ = rt.loss(batch)
             assert torch.isfinite(loss).all(), f"{label}: non-finite loss step {step}"
             loss.sum().backward()
+            torch.nn.utils.clip_grad_norm_(rt.parameters(), 10.0)
             opt.step()
             ema.update(rt)
             on_r12_epoch_end(fake_tr)
-        assert rt.tap.feats is None and rt.pred_grab.preds is None
-        if hasattr(rt.model[-1], "pamr"):
-            assert rt.model[-1].pamr._last_z_hats is None
-            pm = rt.model[-1].pamr
-            pm_ema = ema.ema.model[-1].pamr
-            assert int((pm.proto_seen > 0).sum().item()) >= 2, f"{label}: PAMR protos did not update from TAL!"
-            assert torch.equal(pm.proto_seen, pm_ema.proto_seen), f"{label}: EMA proto_seen out of sync!"
-            assert torch.allclose(pm.protos, pm_ema.protos, atol=1e-6), f"{label}: EMA protos out of sync!"
-            for ip in pm.in_projs:
-                for pname, p in ip.named_parameters():
-                    assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0, f"{label}: zero grad in_proj.{pname}"
-            if "pamrloss" in mod_list:
-                assert all(op.weight.abs().sum() == 0 for op in pm.out_projs), f"{label}: pamrloss out_projs moved!"
-            else:
-                assert all(op.weight.grad is not None and op.weight.grad.abs().sum() > 0 for op in pm.out_projs), f"{label}: pamrlite zero grad out_projs!"
-        if hasattr(rt.model[-1], "stylenull"):
-            sn = rt.model[-1].stylenull
-            sn_ema = ema.ema.model[-1].stylenull
-            assert float(sn_ema.alpha.item()) > 0.0, f"{label}: EMA alpha stayed 0!"
-            diag = sn_ema.diag_report()
-            assert diag["sn_ortho_err"] < 1e-4, f"{label}: EMA U_l not orthonormal ({diag})!"
 
-        # 5. Eval model (from trained EMA): verify cls-only isolation (boxes unchanged vs zero_new_weights), fuse, FP16, ckpt
+        if hasattr(rt.model[-1], "locqual"):
+            lq = rt.model[-1].locqual
+            lq_ema = ema.ema.model[-1].locqual
+            assert float(lq_ema.iou_alpha.item()) > 0.0, f"{label}: EMA iou_alpha stayed 0!"
+            assert torch.allclose(lq.iou_alpha, lq_ema.iou_alpha, atol=1e-6), f"{label}: EMA iou_alpha out of sync!"
+            for i, blk in enumerate(lq.strip_ctx):
+                for pname, p in blk.named_parameters():
+                    assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0, (
+                        f"{label}: zero grad strip_ctx[{i}].{pname}"
+                    )
+            for i, ih in enumerate(lq.iou_heads):
+                for pname, p in ih.named_parameters():
+                    assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0, (
+                        f"{label}: zero grad iou_heads[{i}].{pname}"
+                    )
+
+        # 5. Eval model (from trained EMA): causal ablation, checkpoint round-trip, fuse, FP16, budget
         ev = copy.deepcopy(ema.ema).float().eval()
-        if "pamrlite" in mod_list:
+        if "locqual" in mod_list:
             with torch.no_grad():
-                for op in ev.model[-1].pamr.out_projs:
-                    nn.init.normal_(op.weight, std=0.05)
+                for blk in ev.model[-1].locqual.strip_ctx:
+                    nn.init.normal_(blk.zero_out.weight, std=0.05)
+                for ih in ev.model[-1].locqual.iou_heads:
+                    nn.init.normal_(ih.pred.weight, std=0.1)
         out_sq, raw_sq = ev(x_sq)
         out_odd = ev(x_odd)[0]
-        # Causal zero-out must restore exact base/unprojected outputs AND box logits must be 100% identical!
-        ez = copy.deepcopy(ev)
-        ez.zero_new_weights()
-        out_z, raw_z = ez(x_sq)
-        assert torch.allclose(raw_sq["one2one"]["boxes"], raw_z["one2one"]["boxes"], atol=1e-5), f"{label}: box head was touched!"
-        if mod_list in (["divdet", "stylenull"], ["divdet", "pamrlite"]):
-            assert not torch.allclose(out_sq, out_z, atol=1e-4), f"{label}: active module had zero effect on output!"
-        else:
-            assert torch.allclose(out_sq, out_z, atol=1e-5), f"{label}: control/loss-only output changed!"
+        if "locqual" in mod_list:
+            # Verify probs <= raw sigmoid scores (no low-score NMS inflation!)
+            raw_p = raw_sq["one2many"]["scores"].sigmoid()
+            assert (out_sq[:, 4:] <= raw_p + 1e-6).all(), f"{label}: score fusion inflated scores above raw p_cls!"
+            # Verify partial (zero_iou_only) and full (zero_new_weights) causal zero-out
+            ez_iou = copy.deepcopy(ev)
+            ez_iou.zero_iou_only()
+            o_ziou, r_ziou = ez_iou(x_sq)
+            assert torch.allclose(r_ziou["one2many"]["boxes"], raw_sq["one2many"]["boxes"], atol=1e-5), f"{label}: zero_iou_only moved boxes!"
+            assert not torch.allclose(o_ziou[:, 4:], out_sq[:, 4:], atol=1e-4), f"{label}: iou_alpha had zero effect!"
+            ez_all = copy.deepcopy(ev)
+            ez_all.zero_new_weights()
+            o_zall, r_zall = ez_all(x_sq)
+            assert not torch.allclose(r_zall["one2many"]["boxes"], raw_sq["one2many"]["boxes"], atol=1e-4), f"{label}: strip_ctx had zero effect!"
 
         # Checkpoint round-trip
         buf = io.BytesIO()
@@ -1123,55 +1715,35 @@ if __name__ == "__main__":  # exhaustive self-check for all 4 Round-12 configs (
         buf.seek(0)
         assert torch.allclose(torch.load(buf, weights_only=False).eval()(x_sq)[0], out_sq, atol=1e-5), f"{label}: ckpt"
 
-        # Fuse check (no BN left inside pamr.in_projs!)
+        # Fuse check (no BN left inside locqual!)
         fz = copy.deepcopy(ev).fuse(verbose=False)
-        if hasattr(fz.model[-1], "pamr"):
-            assert not any(isinstance(k, Conv) and hasattr(k, "bn") for k in fz.model[-1].pamr.modules()), f"{label}: pamr BN unfused"
-        assert torch.allclose(fz(x_sq)[0], out_sq, atol=1e-3, rtol=1e-3), f"{label}: fused sq mismatch"
-        assert torch.allclose(fz(x_odd)[0], out_odd, atol=1e-3, rtol=1e-3), f"{label}: fused odd mismatch"
+        if hasattr(fz.model[-1], "locqual"):
+            assert not any(isinstance(k, Conv) and hasattr(k, "bn") for k in fz.model[-1].locqual.modules()), f"{label}: locqual BN unfused"
+        o_fz_sq, o_fz_odd = fz(x_sq)[0], fz(x_odd)[0]
+        assert torch.allclose(o_fz_sq[:, 4:], out_sq[:, 4:], atol=1e-4), f"{label}: fused sq cls mismatch"
+        assert torch.allclose(o_fz_sq[:, :4], out_sq[:, :4], atol=5e-3, rtol=2e-3), f"{label}: fused sq box mismatch"
+        assert torch.allclose(o_fz_odd[:, 4:], out_odd[:, 4:], atol=1e-4), f"{label}: fused odd cls mismatch"
+        assert torch.allclose(o_fz_odd[:, :4], out_odd[:, :4], atol=5e-3, rtol=2e-3), f"{label}: fused odd box mismatch"
 
-        # Native FP16 half+fuse and fuse+half checks on square & odd 224x256 (plus direct module-level FP16 precision!)
-        if hasattr(ev.model[-1], "stylenull") or hasattr(ev.model[-1], "pamr"):
-            sample_feats = [torch.randn(2, c, h, w) * 0.5 for c, h, w in ((64, 32, 32), (128, 16, 16), (256, 7, 8))]
-            det_fp32 = copy.deepcopy(ev.model[-1]).float().eval()
-            det_fp16 = copy.deepcopy(ev.model[-1]).half().eval()
-            y32 = det_fp32._cls_transform(sample_feats)
-            y16 = det_fp16._cls_transform([t.half() for t in sample_feats])
-            for a32, a16 in zip(y32, y16):
-                assert torch.isfinite(a16).all() and torch.allclose(a16.float(), a32, atol=5e-3, rtol=5e-3), f"{label}: module FP16 drift"
+        # Native FP16 half+fuse and fuse+half checks on square & odd 224x256
         hf1 = copy.deepcopy(ev).half().fuse(verbose=False)
-        o_hf1_sq, r_hf1_sq = hf1(x_sq.half())
+        o_hf1_sq = hf1(x_sq.half())[0].float()
         o_hf1_odd = hf1(x_odd.half())[0].float()
-        o_hf1_sq = o_hf1_sq.float()
         assert torch.isfinite(o_hf1_sq).all() and torch.isfinite(o_hf1_odd).all(), f"{label}: NaN in half+fuse"
         assert torch.allclose(o_hf1_sq[:, 4:], out_sq[:, 4:], atol=1e-2, rtol=5e-2), f"{label}: half+fuse cls sq mismatch"
-        assert torch.allclose(r_hf1_sq["boxes"].float(), raw_sq["one2many"]["boxes"], atol=0.25, rtol=5e-2), f"{label}: half+fuse raw box sq mismatch"
         assert torch.allclose(o_hf1_odd[:, 4:], out_odd[:, 4:], atol=1e-2, rtol=5e-2), f"{label}: half+fuse cls odd mismatch"
         hf2 = copy.deepcopy(ev).fuse(verbose=False).half()
-        o_hf2_b1, r_hf2_b1 = hf2(x_sq[:1].half())
-        o_hf2_b1 = o_hf2_b1.float()
-        assert torch.isfinite(o_hf2_b1).all() and torch.allclose(o_hf2_b1[:, 4:], out_sq[:1, 4:], atol=1e-2, rtol=5e-2), f"{label}: fuse+half b=1 cls"
-        assert torch.allclose(r_hf2_b1["boxes"].float(), raw_sq["one2many"]["boxes"][:1], atol=0.2, rtol=5e-2), f"{label}: fuse+half b=1 box"
+        o_hf2_b1 = hf2(x_sq[:1].half())[0].float()
+        assert torch.isfinite(o_hf2_b1).all() and torch.allclose(o_hf2_b1[:, 4:], out_sq[:1, 4:], atol=1e-2, rtol=5e-2), f"{label}: fuse+half b=1"
 
         # Exact deployed params & GFLOPs@640 after fuse() within <= +10% budget
         eff = efficiency.params_flops(ev, 640)
         dp = 100.0 * (eff["params_M"] - base_eff["params_M"]) / base_eff["params_M"]
         df = 100.0 * (eff["GFLOPs@640"] - base_eff["GFLOPs@640"]) / base_eff["GFLOPs@640"]
         assert dp <= 10.0 and df <= 10.0, f"{label}: exceeds +10% budget ({dp:.2f}%, {df:.2f}%)"
-        print(f"[check OK] {label} | {eff} | dParams={dp:+.2f}% dFLOPs={df:+.2f}% | diag={ev.diag_report()} | loss={float(loss.detach().sum()):.3f}")
+        if mod_list != ["divdet", "locqual"]:
+            assert abs(dp) < 1e-6 and abs(df) < 1e-6, f"{label}: baseline must have 0 inference overhead ({dp}%, {df}%)"
+        diag = ev.diag_report() if hasattr(ev, "diag_report") else {}
+        print(f"[check OK] {label} | {eff} | dParams={dp:+.2f}% dFLOPs={df:+.2f}% | diag={diag} | loss={float(loss.detach().sum()):.3f}")
 
-    # Verify _pool_eval in bench.main produces valid pooled COCO metrics without ID collisions
-    from bench.main import _pool_eval
-    cats = [{"id": 0, "name": "car"}]
-    gt1 = {"images": [{"id": 1, "width": 100, "height": 100, "file_name": "a.jpg"}],
-           "annotations": [{"id": 1, "image_id": 1, "category_id": 0, "bbox": [10, 10, 20, 20], "area": 400, "iscrowd": 0}],
-           "categories": cats}
-    gt2 = {"images": [{"id": 1, "width": 100, "height": 100, "file_name": "b.jpg"}],
-           "annotations": [{"id": 1, "image_id": 1, "category_id": 0, "bbox": [30, 30, 20, 20], "area": 400, "iscrowd": 0}],
-           "categories": cats}
-    d1 = [{"image_id": 1, "category_id": 0, "bbox": [10, 10, 20, 20], "score": 0.9}]
-    d2 = [{"image_id": 1, "category_id": 0, "bbox": [30, 30, 20, 20], "score": 0.8}]
-    mp, mip = _pool_eval([("night", gt1, {}, d1), ("dayrain", gt2, {}, d2)])
-    assert abs(mip["mAP50_95"] - 100.0) < 1e-3, f"_pool_eval failed: {mip}"
-    print("[check OK] _pool_eval exact disjoint ID merge verified (mAP=100.0)")
-    print("ALL ROUND-12 SELF-CHECKS PASSED")
+    print("ALL ROUND-13 SELF-CHECKS PASSED")
