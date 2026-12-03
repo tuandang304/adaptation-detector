@@ -2,7 +2,7 @@
 smoke: false
 data_dir: /tmp/bench_data
 model: yolo26n
-epochs: 30
+epochs: 100
 imgsz: 640
 seed: 0
 eval_splits: [valid, night, nightrain, duskrain, dayrain]
