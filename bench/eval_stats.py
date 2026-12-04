@@ -173,7 +173,7 @@ def eval_worker(gpu: int, tags: list[str], ckpt_dir: str, bdd_root: str, cs_root
         np.savez_compressed(Path(out) / f"dets5b_{tag}.npz",
                             **{f"{v}__{k}": a for v in [*SPLITS, "cityscapes", "pooled"] for k, a in arrs[v].items()})
         (Path(out) / f"stats5b_{tag}.json").write_text(json.dumps(res, indent=2))
-        print(f"[heldout] {tag:12s} ({device}, {time.time() - t0:.0f}s) "
+        print(f"[heldout] ({TAGS.index(tag) + 1}/{len(TAGS)}) {tag:12s} ({device}, {time.time() - t0:.0f}s) "
               f"pooled={res['bdd_unseen']['pooled_unseen']['mAP50_95']:.2f} "
               f"CS={res['cityscapes_val']['mAP50_95']:.2f}", flush=True)
 
@@ -330,7 +330,7 @@ def main() -> None:
     }
     (out / "stage5b_stats.json").write_text(json.dumps(result, indent=2))
     p, c = boot["pooled"], boot["cityscapes"]
-    print(f"[result] {json.dumps({'stage': 'heldout_stats', 'reps': boot['reps'], 'minutes': result['minutes'], **{f'pooled_{k}': v for k, v in p.items() if k != 'method_mean'}, 'pooled_method_mean': p['method_mean'], 'cityscapes_dhpsc_minus_stock': c['dhpsc_minus_stock']})}", flush=True)
+    print(f"[result] {json.dumps({'stage': 'heldout_stats', 'reps': boot['reps'], 'minutes': result['minutes'], 'pooled_shift': round(p['method_mean']['dhpsc'], 2), 'cityscapes_map': round(c['method_mean']['dhpsc'], 2), 'd_dhpsc_stock': p['dhpsc_minus_stock']['mean'], 'ci_lo': p['dhpsc_minus_stock']['lo95'], 'ci_hi': p['dhpsc_minus_stock']['hi95'], 'd_dhpsc_ctrl': p['dhpsc_minus_ctrl']['mean'], 'ci_lo_ctrl': p['dhpsc_minus_ctrl']['lo95'], 'ci_hi_ctrl': p['dhpsc_minus_ctrl']['hi95'], 'p_gt0_ctrl': p['dhpsc_minus_ctrl']['p_gt0']})}", flush=True)
 
 
 if __name__ == "__main__":
