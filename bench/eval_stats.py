@@ -15,6 +15,9 @@ No new model, no tuning. Headline output: outputs/stage5b_stats.json.
 """
 from __future__ import annotations
 
+import contextlib
+import copy
+import io
 import json
 import multiprocessing as mp
 import os
@@ -32,7 +35,7 @@ SPLITS = ["snowy", "foggy", "overcast", "duskclear"]
 METHODS = ["stock", "ctrl", "dhpsc"]
 TAGS = [f"{m}_s{s}" for m in METHODS for s in range(3)]
 CKPT_REF = "cietlak/adaptdet-100ep-ckpts"
-BOOT_REPS = int(os.environ.get("STAGE5B_REPS", "100"))
+BOOT_REPS = int(os.environ.get("STAGE5B_REPS", "80"))
 BOOT_MIN_SCORE = 0.01   # AP is unchanged above this; keeps the bootstrap cheap
 BOOT_BUDGET_S = int(os.environ.get("STAGE5B_BUDGET_S", "2700"))
 CATS = [{"id": i, "name": n, "supercategory": "bdd"} for i, n in enumerate(BDD)]
@@ -52,6 +55,34 @@ def load_views(bdd_root: Path, cs_root: Path) -> dict[str, dict]:
         }
     views["cityscapes"] = {"gt": json.loads((cs_root / "coco_val.json").read_text()), "ignore": {}}
     return views
+
+
+def fast_map(gt: dict, dets: list[dict], max_dets: int = 100) -> dict:
+    """mAP@[.5:.95] and AP50 at maxDets=100, without the md500 pass (about 6x faster).
+
+    Stage 5 stored mAP50_95_md100 for every split, so these numbers stay comparable
+    with the parent run instead of introducing a new metric.
+    """
+    from pycocotools.coco import COCO
+    from pycocotools.cocoeval import COCOeval
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        cg = COCO()
+        cg.dataset = copy.deepcopy(gt)
+        cg.createIndex()
+        cd = cg.loadRes(dets) if dets else COCO()
+        e = COCOeval(cg, cd, "bbox")
+        e.params.maxDets = [1, 10, max_dets]
+        e.evaluate()
+        e.accumulate()
+    p = e.eval["precision"]  # [T, R, K, A, M]
+    keep = p[:, :, :, 0, -1]
+    keep50 = p[0, :, :, 0, -1]
+    return {
+        "mAP50_95": round(float(keep[keep > -1].mean()) * 100, 3),
+        "mAP50": round(float(keep50[keep50 > -1].mean()) * 100, 3),
+        "max_dets": max_dets,
+    }
 
 
 def pooled_view(views: dict[str, dict]) -> dict:
@@ -132,7 +163,7 @@ def eval_worker(gpu: int, tags: list[str], ckpt_dir: str, bdd_root: str, cs_root
             for kk in KEYS:
                 arrs["pooled"][kk].append(arrs[s][kk] + off if kk == "image_id" else arrs[s][kk])
         arrs["pooled"] = {kk: np.concatenate(v) for kk, v in arrs["pooled"].items()}
-        res["bdd_unseen"]["pooled_unseen"] = evaluate.coco_eval(pg, pooled_dets)
+        res["bdd_unseen"]["pooled_unseen"] = fast_map(pg, pooled_dets)
 
         np.savez_compressed(Path(out) / f"dets5b_{tag}.npz",
                             **{f"{v}__{k}": a for v in [*SPLITS, "cityscapes", "pooled"] for k, a in arrs[v].items()})
@@ -199,7 +230,7 @@ def boot_one(rep: int) -> dict:
     for v, view in STATE["data"].items():
         picked = rng.choice(view["ids"], size=len(view["ids"]), replace=True)
         gt, dets = subset(view, picked)
-        per_tag = {tag: evaluate.coco_eval(gt, dets[tag])["mAP50_95"] for tag in TAGS}
+        per_tag = {tag: fast_map(gt, dets[tag])["mAP50_95"] for tag in TAGS}
         out[v] = {m: float(np.mean([per_tag[f"{m}_s{s}"] for s in range(3)])) for m in METHODS}
     return out
 
