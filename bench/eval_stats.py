@@ -35,9 +35,9 @@ SPLITS = ["snowy", "foggy", "overcast", "duskclear"]
 METHODS = ["stock", "ctrl", "dhpsc"]
 TAGS = [f"{m}_s{s}" for m in METHODS for s in range(3)]
 CKPT_REF = "cietlak/adaptdet-100ep-ckpts"
-BOOT_REPS = int(os.environ.get("STAGE5B_REPS", "80"))
+BOOT_REPS = int(os.environ.get("STAGE5B_REPS", "100"))
 BOOT_MIN_SCORE = 0.01   # AP is unchanged above this; keeps the bootstrap cheap
-BOOT_BUDGET_S = int(os.environ.get("STAGE5B_BUDGET_S", "2700"))
+BOOT_BUDGET_S = int(os.environ.get("STAGE5B_BUDGET_S", "3600"))
 CATS = [{"id": i, "name": n, "supercategory": "bdd"} for i, n in enumerate(BDD)]
 KEYS = ("image_id", "category_id", "bbox", "score")
 EMPTY = (np.empty(0, dtype=np.int16), np.empty((0, 4), dtype=np.float32), np.empty(0, dtype=np.float32))
@@ -127,14 +127,19 @@ def composition(data_dir: Path, bdd_root: Path) -> dict:
 # ---------------------------------------------------------------- inference
 
 
-def dets_to_arrays(dets: list[dict]) -> dict[str, np.ndarray]:
+def dets_to_arrays(dets: list[dict], max_dets: int = 100) -> dict[str, np.ndarray]:
+    """Top-`max_dets` detections per image, sorted by score; AP at maxDets=100 ignores the rest."""
     dets = [d for d in dets if d["score"] >= BOOT_MIN_SCORE]
-    return {
-        "image_id": np.asarray([d["image_id"] for d in dets], dtype=np.int64),
-        "category_id": np.asarray([d["category_id"] for d in dets], dtype=np.int16),
-        "bbox": np.asarray([d["bbox"] for d in dets], dtype=np.float32).reshape(-1, 4),
-        "score": np.asarray([d["score"] for d in dets], dtype=np.float32),
-    }
+    iid = np.asarray([d["image_id"] for d in dets], dtype=np.int64)
+    cat = np.asarray([d["category_id"] for d in dets], dtype=np.int16)
+    box = np.asarray([d["bbox"] for d in dets], dtype=np.float32).reshape(-1, 4)
+    score = np.asarray([d["score"] for d in dets], dtype=np.float32)
+    order = np.lexsort((-score, iid))
+    iid, cat, box, score = iid[order], cat[order], box[order], score[order]
+    uniq, first = np.unique(iid, return_index=True)
+    rank = np.arange(len(iid)) - first[np.searchsorted(uniq, iid)]
+    keep = rank < max_dets
+    return {"image_id": iid[keep], "category_id": cat[keep], "bbox": box[keep], "score": score[keep]}
 
 
 def eval_worker(gpu: int, tags: list[str], ckpt_dir: str, bdd_root: str, cs_root: str, out: str) -> None:
@@ -163,7 +168,7 @@ def eval_worker(gpu: int, tags: list[str], ckpt_dir: str, bdd_root: str, cs_root
             for kk in KEYS:
                 arrs["pooled"][kk].append(arrs[s][kk] + off if kk == "image_id" else arrs[s][kk])
         arrs["pooled"] = {kk: np.concatenate(v) for kk, v in arrs["pooled"].items()}
-        res["bdd_unseen"]["pooled_unseen"] = fast_map(pg, pooled_dets)
+        res["bdd_unseen"]["pooled_unseen"] = fast_map(pg, pooled_dets, max_dets=500)  # parent metric
 
         np.savez_compressed(Path(out) / f"dets5b_{tag}.npz",
                             **{f"{v}__{k}": a for v in [*SPLITS, "cityscapes", "pooled"] for k, a in arrs[v].items()})
@@ -276,9 +281,16 @@ def bootstrap(data: dict) -> dict:
 
 
 def main() -> None:
+    import platform
+
     import torch
 
     t0 = time.time()
+    gpus = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
+    print(f"[env] commit={os.environ.get('ORX_COMMIT', 'unknown')} python={platform.python_version()} "
+          f"torch={torch.__version__} cuda={torch.version.cuda} gpus={gpus}", flush=True)
+    print(f"[config] tags={len(TAGS)} views={[*SPLITS, 'cityscapes', 'pooled']} reps={BOOT_REPS} "
+          f"boot_maxdets=100 boot_min_score={BOOT_MIN_SCORE} pooled_metric=maxDets500", flush=True)
     out = Path(os.environ.get("ORX_OUTPUT_DIR", "outputs"))
     out.mkdir(parents=True, exist_ok=True)
     data_dir = Path("/tmp/bench_data")
@@ -317,8 +329,8 @@ def main() -> None:
         "minutes": round((time.time() - t0) / 60.0, 1),
     }
     (out / "stage5b_stats.json").write_text(json.dumps(result, indent=2))
-    print(f"[result] {{\"stage\": \"heldout_stats\", \"reps\": {boot['reps']}, "
-          f"\"minutes\": {result['minutes']}}}", flush=True)
+    p, c = boot["pooled"], boot["cityscapes"]
+    print(f"[result] {json.dumps({'stage': 'heldout_stats', 'reps': boot['reps'], 'minutes': result['minutes'], **{f'pooled_{k}': v for k, v in p.items() if k != 'method_mean'}, 'pooled_method_mean': p['method_mean'], 'cityscapes_dhpsc_minus_stock': c['dhpsc_minus_stock']})}", flush=True)
 
 
 if __name__ == "__main__":
